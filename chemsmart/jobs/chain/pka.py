@@ -8,6 +8,7 @@ and ``_crest_job_label``.
 
 import logging
 import os
+import time
 
 from chemsmart.jobs.chain.sampling import (
     build_pka_crest_job,
@@ -29,6 +30,7 @@ class PKaJob:
 
     opt_job_class = None
     sp_job_class = None
+    _REFERENCE_WAIT_SECONDS = 30
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -363,55 +365,115 @@ class PKaJob:
         """Return True when this reference job has already been launched."""
         return os.path.exists(job.inputfile)
 
+    def _reference_lock_path(self, job):
+        return job.inputfile + ".lock"
+
     def _claim_reference_job(self, job):
         """Return True when this process should submit *job*.
 
         Batch members that share a reference file use the same label.
         The first process to create the lock submits; the others do not
-        launch another copy.
+        launch another copy. The lock is removed when that run returns.
         """
-        lock_path = job.inputfile + ".lock"
+        lock_path = self._reference_lock_path(job)
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             return False
-        os.close(fd)
-        return not self._reference_submission_exists(job)
+        try:
+            os.write(fd, b"running\n")
+        finally:
+            os.close(fd)
+        if self._reference_submission_exists(job):
+            self._release_reference_job(job)
+            return False
+        return True
+
+    def _release_reference_job(self, job):
+        try:
+            os.remove(self._reference_lock_path(job))
+        except FileNotFoundError:
+            return
+
+    def _reference_owner_is_running(self, job):
+        """Return True when another process holds the live reference lock."""
+        try:
+            return os.path.getsize(self._reference_lock_path(job)) > 0
+        except OSError:
+            return False
+
+    def _await_shared_reference_job(self, job):
+        """Wait until a reference job owned by another process finishes.
+
+        Returns True when the job reaches normal termination. Returns False
+        when the owner releases the lock before that.
+        """
+        logger.info(
+            "Reference job %s is already running; waiting for it to finish.",
+            job.label,
+        )
+        while not job.is_complete():
+            if not self._reference_owner_is_running(job):
+                if job.is_complete():
+                    break
+                logger.info(
+                    "Reference job %s ended before normal termination.",
+                    job.label,
+                )
+                return False
+            logger.info(
+                "Reference job %s is still running.",
+                job.label,
+            )
+            time.sleep(self._REFERENCE_WAIT_SECONDS)
+        logger.info("Reference job %s finished.", job.label)
+        return True
 
     def _run_shared_reference_jobs(self, jobs, phase_label):
-        """Submit reference jobs that no other batch member has launched.
+        """Run reference jobs that no other batch member is running.
 
-        Claim each job immediately before it runs. An incomplete job stops
-        the phase, and its lock is not held for the species that follow.
-        A child whose program differs from the parent keeps its own runner.
+        The process that creates the lock runs the job and removes the lock
+        when that run returns. Other batch members wait while the lock is
+        held. An input file left by a finished run is not launched again.
+        An incomplete job run by this process stops the phase. A child whose
+        program differs from the parent keeps its own runner.
         """
         for job in jobs or []:
             if job is None or job.is_complete():
                 continue
             if self._reference_submission_exists(job):
-                logger.info(
-                    "Reference job %s is already submitted; "
-                    "not launching another copy.",
-                    job.label,
-                )
+                if self._reference_owner_is_running(job):
+                    self._await_shared_reference_job(job)
+                else:
+                    logger.info(
+                        "Reference job %s is already submitted; "
+                        "not launching another copy.",
+                        job.label,
+                    )
                 continue
             if not self._claim_reference_job(job):
-                logger.info(
-                    "Reference job %s is owned by another pKa job; "
-                    "not launching another copy.",
-                    job.label,
-                )
+                if self._reference_owner_is_running(job):
+                    self._await_shared_reference_job(job)
+                else:
+                    logger.info(
+                        "Reference job %s is owned by another pKa job; "
+                        "not launching another copy.",
+                        job.label,
+                    )
                 continue
             parent_runner = (
                 self.jobrunner if job.PROGRAM == self.PROGRAM else None
             )
-            run_phase_jobs(
-                parent_runner=parent_runner,
-                jobs=[job],
-                stop_on_incomplete=True,
-                logger_obj=logger,
-                phase_label=phase_label,
-            )
+            try:
+                run_phase_jobs(
+                    parent_runner=parent_runner,
+                    jobs=[job],
+                    stop_on_incomplete=True,
+                    logger_obj=logger,
+                    phase_label=phase_label,
+                )
+            finally:
+                self._release_reference_job(job)
             if not job.is_complete():
                 break
 

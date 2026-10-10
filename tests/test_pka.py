@@ -527,6 +527,57 @@ class TestSharedReferenceJobs:
         first.ref_conjugate_base_crest_job.is_complete = lambda: True
         assert first._selected_crest_conformers() is not None
 
+    def test_sibling_waits_for_running_reference_crest(
+        self, tmp_path, monkeypatch, gaussian_jobrunner_no_scratch
+    ):
+        """A fragment waits while another process still holds the CREST lock."""
+        monkeypatch.chdir(tmp_path)
+        reference = tmp_path / "pyridinium_reference.xyz"
+        reference.write_text(
+            "3\nref\nO 0.0 0.0 0.0\nH 0.0 0.0 1.0\nH 0.0 1.0 0.0\n"
+        )
+        target = tmp_path / "pyridine.xyz"
+        target.write_text(
+            "3\npyr\nN 0.0 0.0 0.0\nH 0.0 0.0 1.0\nH 0.0 1.0 0.0\n"
+        )
+
+        from chemsmart.io.molecules.structure import Molecule
+        from chemsmart.jobs.job import Job
+
+        molecule = Molecule.from_filepath(str(target))
+        calls = []
+
+        def _fake_run(self, **kwargs):
+            calls.append(self.label)
+
+        monkeypatch.setattr(Job, "run", _fake_run)
+
+        job = _direct_pka_job(
+            "gaussian",
+            molecule,
+            gaussian_jobrunner_no_scratch,
+            sampling=True,
+            label="pyridine_series_frag2_pka",
+            scheme="proton exchange",
+            reference_file=str(reference),
+            reference_proton_index=2,
+        )
+        href = job.ref_acid_crest_job
+        ref = job.ref_conjugate_base_crest_job
+        Path(href.inputfile).write_text("")
+        Path(href.inputfile + ".lock").write_text("running\n")
+        ref.is_complete = lambda: True
+
+        def _sleep(seconds):
+            href.is_complete = lambda: True
+
+        monkeypatch.setattr("chemsmart.jobs.chain.pka.time.sleep", _sleep)
+
+        job._run_ref_crest_jobs()
+
+        assert calls == []
+        assert href.is_complete() is True
+
 
 class TestAqueousProtonSolutionFreeEnergy:
     def test_value_at_298_15_k(self):
