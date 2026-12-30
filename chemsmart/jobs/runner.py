@@ -68,6 +68,7 @@ def run_phase_jobs(
     jobs: Optional[Sequence] = None,
     jobs_factory: Optional[Callable[[], Optional[Sequence]]] = None,
     stop_on_incomplete: bool = False,
+    raise_on_failure: bool = False,
     before_run: Optional[Callable[[], None]] = None,
     logger_obj=None,
     phase_label: str = "phase",
@@ -76,6 +77,7 @@ def run_phase_jobs(
 
     Phase siblings are always executed sequentially. When
     ``stop_on_incomplete`` is true, an incomplete child stops the phase early.
+    Set ``raise_on_failure`` to propagate a child JobFailedError to the caller.
 
     For pKa, intra-molecule phases (gas opt, solvation SP, reference legs, etc.)
     never run in parallel by design. ``--run-in-parallel`` applies to separate
@@ -87,6 +89,7 @@ def run_phase_jobs(
         jobs=jobs,
         jobs_factory=jobs_factory,
         stop_on_incomplete=stop_on_incomplete,
+        raise_on_failure=raise_on_failure,
         before_run=before_run,
         logger_obj=logger_obj,
         phase_label=phase_label,

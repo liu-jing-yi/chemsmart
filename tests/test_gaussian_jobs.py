@@ -39,6 +39,7 @@ from chemsmart.jobs.gaussian.traj import GaussianTrajJob
 from chemsmart.jobs.gaussian.uvvis import GaussianUVVISJob
 from chemsmart.jobs.gaussian.wbi import GaussianWBIJob
 from chemsmart.jobs.gaussian.writer import GaussianInputWriter
+from chemsmart.jobs.job import JobFailedError
 from chemsmart.jobs.runner import JobRunner
 from chemsmart.settings.gaussian import GaussianProjectSettings
 from tests.helpers import (
@@ -3355,7 +3356,8 @@ class TestRunPhaseStateMachine:
         # factory's default auto-complete-on-run behaviour).
         for opt_job in job.opt_jobs:
             opt_job.run.side_effect = None
-        job._run()
+        with pytest.raises(JobFailedError, match="gas phase optimization"):
+            job._run()
         # `_execute_phase_jobs` stops the loop as soon as one job is
         # found incomplete, so only the first job actually ran.
         job.opt_jobs[0].run.assert_called_once()
@@ -3392,7 +3394,10 @@ class TestRunPhaseStateMachine:
         # jobs are run but never mark themselves complete.
         for ref_job in job.ref_opt_jobs:
             ref_job.run.side_effect = None
-        job._run()
+        with pytest.raises(
+            JobFailedError, match="reference gas phase optimization"
+        ):
+            job._run()
         for opt_job in job.opt_jobs:
             opt_job.run.assert_called_once()
         job.ref_opt_jobs[0].run.assert_called_once()
@@ -3414,6 +3419,58 @@ class TestRunPhaseStateMachine:
         )
         job._run()
         assert job.is_complete() is True
+
+    @pytest.mark.parametrize("failure", ["engine", "incomplete", "owner"])
+    def test_reference_sp_failure_fails_parent_and_releases_lock(
+        self,
+        failure,
+        ethanol_molecule,
+        pka_settings_with_reference,
+        patched_sub_jobs,
+        monkeypatch,
+    ):
+        """The final reference SP must succeed even when another task ran it."""
+        job = GaussianpKaJob(
+            molecule=ethanol_molecule,
+            settings=pka_settings_with_reference,
+            label="pka_test",
+        )
+        create_sp = job._create_ref_sp_jobs
+
+        def prepare_reference_sp():
+            create_sp()
+            last = job.ref_sp_jobs[-1]
+            if failure == "engine":
+                last.run.side_effect = JobFailedError("SCF failed")
+            elif failure == "incomplete":
+                last.run.side_effect = None
+            else:
+                Path(last.inputfile).touch()
+                Path(job._reference_lock_path(last)).write_text("running\\n")
+
+        def release_owner(_seconds):
+            job._release_reference_job(job.ref_sp_jobs[-1])
+
+        monkeypatch.setattr(job, "_create_ref_sp_jobs", prepare_reference_sp)
+        monkeypatch.setattr(
+            "chemsmart.jobs.chain.pka.time.sleep", release_owner
+        )
+        with pytest.raises(
+            JobFailedError, match="reference solution phase SP"
+        ) as exc:
+            job.run()
+
+        first, last = job.ref_sp_jobs
+        first.run.assert_called_once()
+        assert last.label in str(exc.value)
+        assert not Path(job._reference_lock_path(last)).exists()
+        if failure == "owner":
+            last.run.assert_not_called()
+        else:
+            last.run.assert_called_once()
+        if failure == "engine":
+            assert "SCF failed" in str(exc.value)
+        assert not job.is_complete()
 
     def test_stops_when_sp_phase_fails(
         self, ethanol_molecule, pka_settings, opt_factory
@@ -3443,7 +3500,8 @@ class TestRunPhaseStateMachine:
                 settings=pka_settings,
                 label="pka_test",
             )
-            job._run()
+            with pytest.raises(JobFailedError, match="solution phase SP"):
+                job._run()
 
         assert job.sp_jobs is not None
         # `_execute_phase_jobs` stops as soon as one job is found

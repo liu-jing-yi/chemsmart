@@ -14,7 +14,8 @@ from chemsmart.jobs.chain.sampling import (
     build_pka_crest_job,
     select_crest_conformers,
 )
-from chemsmart.jobs.runner import decide_phase_transition, run_phase_jobs
+from chemsmart.jobs.job import JobFailedError
+from chemsmart.jobs.runner import run_phase_jobs
 from chemsmart.utils.datasets import (
     pka_job_species_outputs,
     pka_subjob_label,
@@ -372,6 +373,7 @@ class PKaJob:
             parent_runner=self.jobrunner,
             jobs=self.opt_jobs,
             stop_on_incomplete=True,
+            raise_on_failure=True,
             logger_obj=logger,
             phase_label="gas phase optimization",
         )
@@ -445,7 +447,7 @@ class PKaJob:
         logger.info("Reference job %s finished.", job.label)
         return True
 
-    def _run_shared_reference_jobs(self, jobs, phase_label):
+    def _run_shared_reference_jobs(self, jobs, phase_label, *, required=True):
         """Run reference jobs that no other batch member is running.
 
         The process that creates the lock runs the job and removes the lock
@@ -485,6 +487,7 @@ class PKaJob:
                     parent_runner=parent_runner,
                     jobs=[job],
                     stop_on_incomplete=True,
+                    raise_on_failure=required,
                     logger_obj=logger,
                     phase_label=phase_label,
                 )
@@ -516,6 +519,7 @@ class PKaJob:
             parent_runner=self.jobrunner,
             jobs=self.sp_jobs,
             stop_on_incomplete=True,
+            raise_on_failure=True,
             logger_obj=logger,
             phase_label="solution phase SP",
         )
@@ -554,6 +558,7 @@ class PKaJob:
         self._run_shared_reference_jobs(
             self.ref_crest_jobs,
             "reference CREST sampling",
+            required=False,
         )
 
     def _select_species_conformers(self, crest_job, fallback_molecule):
@@ -593,64 +598,46 @@ class PKaJob:
             return None
         return ha_confs, a_confs, href_confs, ref_confs
 
+    def _require_complete_phase(self, jobs, phase_label):
+        """A finished pKa task must have usable output for every required job."""
+        if not jobs:
+            raise JobFailedError(f"{self.label}: no jobs for {phase_label}.")
+        for job in jobs:
+            if not job.is_complete():
+                raise JobFailedError(
+                    f"{self.label}: {phase_label} incomplete for {job.label}."
+                )
+
     def _run(self, **kwargs):
-        """Run CREST when requested, then gas-phase opt and solvent SP."""
+        """Run the cycle or fail the task before starting dependent phases."""
         if self.settings.sampling:
             self._run_crest_jobs()
             if self.has_reference_jobs:
                 self._run_ref_crest_jobs()
             selected = self._selected_crest_conformers()
-            crest_transition = decide_phase_transition(
-                phase_name="CREST",
-                require_complete=True,
-                is_complete=selected is not None,
-                stop_message="CREST jobs incomplete, halting serial execution.",
-            )
-            if not crest_transition.proceed:
-                logger.info(crest_transition.message)
-                return
+            if selected is None:
+                raise JobFailedError(f"{self.label}: CREST jobs incomplete.")
             self._prepare_target_opt_jobs(selected[0], selected[1])
             if self.has_reference_jobs:
                 self._prepare_ref_opt_jobs(selected[2], selected[3])
 
         self._run_opt_jobs()
-
-        opt_transition = decide_phase_transition(
-            phase_name="Opt",
-            require_complete=True,
-            is_complete=self._opt_jobs_are_complete(),
-            stop_message="Opt jobs incomplete, halting serial execution.",
-        )
-        if not opt_transition.proceed:
-            logger.info(opt_transition.message)
-            return
+        self._require_complete_phase(self.opt_jobs, "gas phase optimization")
 
         if self.has_reference_jobs:
             self._run_ref_opt_jobs()
-            ref_opt_transition = decide_phase_transition(
-                phase_name="Ref Opt",
-                require_complete=True,
-                is_complete=self._ref_opt_jobs_are_complete(),
-                stop_message="Ref Opt jobs incomplete, halting serial execution.",
+            self._require_complete_phase(
+                self.ref_opt_jobs, "reference gas phase optimization"
             )
-            if not ref_opt_transition.proceed:
-                logger.info(ref_opt_transition.message)
-                return
 
         self._run_sp_jobs()
-
-        sp_transition = decide_phase_transition(
-            phase_name="SP",
-            require_complete=True,
-            is_complete=self._sp_jobs_are_complete(),
-            stop_message="SP jobs incomplete, halting serial execution.",
-        )
-        if not sp_transition.proceed:
-            logger.info(sp_transition.message)
-            return
+        self._require_complete_phase(self.sp_jobs, "solution phase SP")
 
         if self.has_reference_jobs:
             self._run_ref_sp_jobs()
+            self._require_complete_phase(
+                self.ref_sp_jobs, "reference solution phase SP"
+            )
 
     def is_complete(self):
         """Return True when target and reference opt and SP jobs have finished.

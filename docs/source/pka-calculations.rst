@@ -42,6 +42,10 @@ CHEMSMART provides pKa workflows in two separate stages:
 -  Use ``chemsmart run`` locally; use ``chemsmart sub`` on an HPC cluster (see :ref:`cli-batch-array-submission` and
    :ref:`pka-hpc-batch-submission`).
 
+-  The run command exits with a nonzero status if a required target or reference optimization or single-point
+   calculation fails or remains incomplete. In a Slurm array, each task reports its own status. Other tasks can
+   continue. A successful exit does not certify the absence of imaginary frequencies or successful CREST sampling.
+
 -  A single structure yields one job (``pka submit``). ``pka batch`` requires a CSV table or multi-molecule CDXML with
    **at least two** rows or fragments; use ``submit`` for a single molecule.
 

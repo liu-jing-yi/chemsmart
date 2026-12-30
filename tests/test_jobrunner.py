@@ -1752,6 +1752,7 @@ class TestRunPhaseJobs:
             jobs=["job1"],
             jobs_factory=None,
             stop_on_incomplete=True,
+            raise_on_failure=False,
             before_run=None,
             logger_obj=None,
             phase_label="opt",

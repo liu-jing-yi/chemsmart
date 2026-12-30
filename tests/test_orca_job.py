@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import pytest
 
 from chemsmart.io.molecules.structure import Molecule
+from chemsmart.jobs.job import JobFailedError
 from chemsmart.jobs.orca.job import (
     ORCAGeneralJob,
     ORCAInpJob,
@@ -1129,7 +1130,8 @@ class TestRunOrchestration:
         )
         for opt_job in job.opt_jobs:
             _stub_is_complete(opt_job, auto_complete_on_run=False)
-        job._run()
+        with pytest.raises(JobFailedError, match="gas phase optimization"):
+            job._run()
         job.opt_jobs[0].run.assert_called_once()
         job.opt_jobs[1].run.assert_not_called()
         for child in job.sp_jobs:
@@ -1197,7 +1199,10 @@ class TestRunOrchestration:
         for ref_job in job.ref_opt_jobs:
             _stub_is_complete(ref_job, auto_complete_on_run=False)
 
-        job._run()
+        with pytest.raises(
+            JobFailedError, match="reference gas phase optimization"
+        ):
+            job._run()
 
         job.ref_opt_jobs[0].run.assert_called_once()
         job.ref_opt_jobs[1].run.assert_not_called()
@@ -1218,7 +1223,8 @@ class TestRunOrchestration:
 
         job._bind_subjob = _stub_bind
 
-        job._run()
+        with pytest.raises(JobFailedError, match="solution phase SP"):
+            job._run()
 
         for opt_job in job.opt_jobs:
             opt_job.run.assert_called_once()
@@ -1244,7 +1250,7 @@ class TestRunOrchestration:
         )
         job._run_ref_sp_jobs()  # must not raise; nothing to run
 
-    def test_run_returns_early_if_sp_jobs_unexpectedly_none(
+    def test_run_fails_if_sp_jobs_unexpectedly_none(
         self, ethanol_molecule, pka_settings, patched_sub_jobs
     ):
         job = ORCApKaJob(
@@ -1257,7 +1263,8 @@ class TestRunOrchestration:
         with patch.object(
             job, "_create_sp_jobs", side_effect=job._clear_target_sp_jobs
         ):
-            job._run()
+            with pytest.raises(JobFailedError, match="solution phase SP"):
+                job._run()
         assert job.sp_jobs is None
         assert not job.is_complete()
 

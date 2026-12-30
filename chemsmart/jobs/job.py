@@ -144,6 +144,7 @@ class Job(RegistryMixin):
         jobs: Optional[Sequence],
         jobs_factory: Optional[Callable[[], Optional[Sequence]]] = None,
         stop_on_incomplete: bool = False,
+        raise_on_failure: bool = False,
         before_run: Optional[Callable[[], None]] = None,
         logger_obj: Optional[logging.Logger] = None,
         phase_label: str = "phase",
@@ -152,6 +153,7 @@ class Job(RegistryMixin):
 
         This centralizes the repeated pattern of optional pre-phase refresh,
         per-job runner propagation, and optional stop-on-incomplete behavior.
+        Required phases can opt in to propagating child JobFailedError.
         """
         if before_run is not None:
             before_run()
@@ -169,6 +171,10 @@ class Job(RegistryMixin):
             try:
                 child_job.run()
             except JobFailedError as exc:
+                if raise_on_failure:
+                    raise JobFailedError(
+                        f"{phase_label} failed for {child_job.label}: {exc}"
+                    ) from exc
                 if logger_obj is not None:
                     logger_obj.error(
                         f"Job {child_job} failed in {phase_label}: {exc}"

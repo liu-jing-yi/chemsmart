@@ -10,6 +10,7 @@ from chemsmart.cli.pka import rewrite_pka_batch_cli_args
 from chemsmart.cli.run import run
 from chemsmart.cli.sub import sub
 from chemsmart.io.file import PKaCDXFile
+from chemsmart.jobs.job import JobFailedError
 from tests.helpers import (
     assert_pka_analysis_finds_job_outputs,
     attach_fake_array_server,
@@ -315,6 +316,75 @@ def _make_crest_search_job(molecule, jobrunner, label="ha_crest"):
         label=label,
         jobrunner=jobrunner,
     )
+
+
+@pytest.mark.parametrize("backend", ["gaussian", "orca"])
+@pytest.mark.parametrize("stage", ["opt", "sp"])
+def test_pka_array_task_exit_status(
+    backend, stage, tmp_path, monkeypatch, setup_sub_pka_batch_test, capsys
+):
+    """Replay two Slurm tasks through the generated script and real CLI."""
+    import runpy
+
+    from chemsmart.jobs.gaussian.pka import GaussianpKaJob
+    from chemsmart.jobs.orca.pka import ORCApKaJob
+    from chemsmart.settings.submitters import ArrayRunScript
+
+    table, captured = setup_sub_pka_batch_test(backend)
+    result = CliRunner().invoke(
+        sub,
+        [
+            "--test",
+            "--server",
+            "dummy",
+            "--no-scratch",
+            "--run-in-parallel",
+            backend,
+            "-p",
+            "test",
+            "-f",
+            str(table),
+            "pka",
+            "-s",
+            "direct",
+            "batch",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    tasks = dict(enumerate(submitted_cli_args(captured), start=1))
+    assert set(tasks) == {1, 2}
+    script = tmp_path / "run_pka_array.py"
+    ArrayRunScript(task_cli=tasks, filename=script).write()
+    job_cls = GaussianpKaJob if backend == "gaussian" else ORCApKaJob
+    first, second = submitted_pka_child_jobs(captured)
+    failed_job = first.opt_jobs[0] if stage == "opt" else first.sp_jobs[0]
+    calls = []
+
+    def run_child(child, **kwargs):
+        calls.append(child.label)
+        # A stale success marker must never hide an explicit engine failure.
+        child.is_complete = lambda: True
+        if child.label == failed_job.label:
+            raise JobFailedError("simulated engine failure")
+
+    monkeypatch.setattr(job_cls.opt_job_class, "_run", run_child)
+    monkeypatch.setattr(job_cls.sp_job_class, "_run", run_child)
+    monkeypatch.delenv("CHEMSMART_TASK_ID", raising=False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("SLURM_ARRAY_TASK_ID", "1")
+    with pytest.raises(SystemExit) as failed:
+        runpy.run_path(str(script), run_name="__main__")
+    assert failed.value.code == 1
+    assert "simulated engine failure" in capsys.readouterr().err
+    expected = [] if stage == "opt" else [job.label for job in first.opt_jobs]
+    assert calls == [*expected, failed_job.label]
+    calls.clear()
+
+    monkeypatch.setenv("SLURM_ARRAY_TASK_ID", "2")
+    with pytest.raises(SystemExit) as succeeded:
+        runpy.run_path(str(script), run_name="__main__")
+    assert succeeded.value.code == 0
+    assert calls == [job.label for job in second.opt_jobs + second.sp_jobs]
 
 
 class TestSharedReferenceJobs:
@@ -803,6 +873,29 @@ class TestPkaCrestSampling:
             water_molecule, crest_jobrunner_no_scratch
         )
         assert select_crest_conformers(crest_job, 1, water_molecule) is None
+
+    def test_missing_crest_output_cannot_report_a_completed_cycle(
+        self,
+        tmp_path,
+        monkeypatch,
+        water_molecule,
+        gaussian_jobrunner_no_scratch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        job = _direct_pka_job(
+            "gaussian",
+            water_molecule,
+            gaussian_jobrunner_no_scratch,
+            sampling=True,
+        )
+        monkeypatch.setattr(job, "_run_crest_jobs", lambda: None)
+        monkeypatch.setattr(
+            job,
+            "_run_opt_jobs",
+            lambda: pytest.fail("Unexpected optimization"),
+        )
+        with pytest.raises(JobFailedError, match="CREST jobs incomplete"):
+            job.run()
 
     def test_select_crest_conformers_missing_xyz_falls_back(
         self,
@@ -4027,6 +4120,7 @@ class TestPKa:
             phase_jobs = jobs_factory() if jobs_factory is not None else jobs
             for child_job in phase_jobs:
                 captured["sp_labels"].append(child_job.label)
+                child_job.is_complete = lambda: True
 
         monkeypatch.setattr(
             "chemsmart.jobs.chain.pka.run_phase_jobs",
