@@ -12,8 +12,10 @@ import os
 from chemsmart.io.molecules.structure import Molecule
 from chemsmart.jobs.orca.settings import (
     ORCAIRCJobSettings,
+    ORCAMECPJobSettings,
     ORCANEBJobSettings,
     ORCAQMMMJobSettings,
+    ORCATDDFTJobSettings,
     ORCATSJobSettings,
 )
 from chemsmart.jobs.writer import InputWriter
@@ -66,7 +68,7 @@ class ORCAInputWriter(InputWriter):
             folder = self.job.folder
         job_inputfile = os.path.join(folder, f"{self.job.label}.inp")
         logger.debug(f"Writing ORCA input file: {job_inputfile}")
-        f = open(job_inputfile, "w")
+        f = open(job_inputfile, "w", encoding="utf-8")
         if self.job.settings.input_string:
             # write the file itself for direct run
             self._write_self(f)
@@ -99,6 +101,20 @@ class ORCAInputWriter(InputWriter):
                         f"Copied solventfilename file {file_to_copy} to {dest}."
                     )
 
+        # PES2 may use a separate orbital guess.  The %mecp block contains
+        # only its basename, so place the referenced GBW beside the input for
+        # both scratch and non-scratch execution.
+        moinp = getattr(self.job.settings, "moinp", None)
+        if moinp is not None:
+            if not os.path.isfile(moinp):
+                raise FileNotFoundError(
+                    f"MECP PES2 orbital file does not exist: {moinp}"
+                )
+            destination = os.path.join(folder, os.path.basename(moinp))
+            if os.path.abspath(moinp) != os.path.abspath(destination):
+                shutil.copy2(moinp, destination)
+                logger.info(f"Copied MECP PES2 orbitals to {destination}.")
+
     def _write_all(self, f):
         """
         Write the complete input file with all sections.
@@ -114,11 +130,14 @@ class ORCAInputWriter(InputWriter):
         self._write_solvent_block(f)
         self._write_mdci_block(f)
         self._write_elprop_block(f)
+        self._write_tddft_block(f)
+        self._write_rel_block(f)
         self._write_qmmm_block(f)
         self._write_modred_block(f)
         self._write_hessian_block(f)
         self._write_irc_block(f)
         self._write_neb_block(f)
+        self._write_mecp_block(f)
         self._write_constrained_atoms(f)
         self._write_charge_and_multiplicity(f)
         self._write_cartesian_coordinates(f)
@@ -199,10 +218,22 @@ class ORCAInputWriter(InputWriter):
         """
         logger.debug("Writing SCF block")
 
-        if self.settings.scf_convergence or self.settings.scf_maxiter:
+        if any(
+            (
+                self.settings.scf_convergence,
+                self.settings.scf_maxiter,
+                self.settings.scf_hftyp,
+                self.settings.scf_broken_sym,
+            )
+        ):
             f.write("%scf\n")
             self._write_scf_maxiter(f)
             self._write_scf_convergence(f)
+            if self.settings.scf_hftyp:
+                f.write(f"  HFTyp {self.settings.scf_hftyp}\n")
+            if self.settings.scf_broken_sym:
+                values = self._format_mecp_values(self.settings.scf_broken_sym)
+                f.write(f"  BrokenSym {values}\n")
             f.write("end\n")
 
     def _write_scf_maxiter(self, f):
@@ -497,6 +528,86 @@ class ORCAInputWriter(InputWriter):
             else:
                 f.write("  Quadrupole False\n")
             f.write("end\n")
+
+    def _write_tddft_block(self, f):
+        """Write ``%tddft`` block for excited-state jobs.
+
+        Only fields explicitly set on :class:`ORCATDDFTJobSettings` are
+        written; ``None`` values are omitted so ORCA falls back to its own
+        defaults.  Booleans use lower-case ``true``/``false`` (accepted by
+        both ORCA 6.0 and 6.1).
+        """
+        if not isinstance(self.settings, ORCATDDFTJobSettings):
+            return
+
+        s = self.settings
+        lines = []
+
+        def _bool(value):
+            return "true" if value else "false"
+
+        if s.nroots is not None:
+            lines.append(f"  NRoots {s.nroots}")
+        if s.triplets is not None:
+            lines.append(f"  Triplets {_bool(s.triplets)}")
+        if s.tda is not None:
+            lines.append(f"  TDA {_bool(s.tda)}")
+        if s.dosoc is not None:
+            lines.append(f"  DoSOC {_bool(s.dosoc)}")
+        if s.printlevel is not None:
+            lines.append(f"  PrintLevel {s.printlevel}")
+        if s.cpcmeq is not None:
+            lines.append(f"  CPCMEQ {_bool(s.cpcmeq)}")
+        if s.donto is not None:
+            lines.append(f"  DoNTO {_bool(s.donto)}")
+        if s.ntostates is not None:
+            states = ",".join(str(int(v)) for v in s.ntostates)
+            # NTOStates is a value list, not a nested block — no trailing ``end``.
+            lines.append(f"  NTOStates {states}")
+        if s.ntothresh is not None:
+            lines.append(f"  NTOThresh {s.ntothresh}")
+        if s.td_maxiter is not None:
+            lines.append(f"  MaxIter {s.td_maxiter}")
+        if s.td_maxdim is not None:
+            lines.append(f"  MaxDim {s.td_maxdim}")
+        if s.td_etol is not None:
+            lines.append(f"  ETol {s.td_etol}")
+        if s.td_rtol is not None:
+            lines.append(f"  RTol {s.td_rtol}")
+        if s.tprint is not None:
+            lines.append(f"  TPrint {s.tprint}")
+        if s.iroot is not None:
+            lines.append(f"  IRoot {s.iroot}")
+        if s.iroot_mult is not None:
+            lines.append(f"  IRootMult {s.iroot_mult}")
+        if s.follow_iroot is not None:
+            lines.append(f"  FollowIRoot {_bool(s.follow_iroot)}")
+
+        if not lines:
+            return
+
+        logger.debug("Writing %tddft block")
+        f.write("%tddft\n")
+        for line in lines:
+            f.write(line + "\n")
+        f.write("end\n")
+
+    def _write_rel_block(self, f):
+        """Write minimal ``%rel`` block for spin-orbit coupling.
+
+        Only ``SOCType`` is emitted; when unset the block is skipped
+        entirely, even if ``DoSOC true`` is requested.
+        """
+        if not isinstance(self.settings, ORCATDDFTJobSettings):
+            return
+        soc_type = self.settings.soc_type
+        if soc_type is None:
+            return
+
+        logger.debug("Writing %rel block")
+        f.write("%rel\n")
+        f.write(f"  SOCType {soc_type}\n")
+        f.write("end\n")
 
     def _write_qmmm_block(self, f):
         """
@@ -972,6 +1083,63 @@ class ORCAInputWriter(InputWriter):
 
         f.write("end\n")
 
+    def _write_mecp_block(self, f):
+        """
+        Write the ORCA ``%mecp`` block for SurfCrossOpt MECP jobs.
+
+        Per ORCA 6.1 §4.9.1, ``%mecp`` only takes a single ``Mult`` keyword
+        that specifies the **PES2** multiplicity.  The **PES1** multiplicity
+        is taken from the ``* xyz`` charge/multiplicity line written by
+        :meth:`_write_charge_and_multiplicity`.  Both states must share
+        the same charge and level of theory.
+
+        ``MaxIter`` does **not** belong in ``%mecp`` — it is a ``%geom``
+        keyword and is handled by the existing geometry-optimization
+        infrastructure in :class:`ORCAJobSettings`.
+
+        Example output::
+
+            %mecp
+              Mult 4
+            end
+
+        Args:
+            f: File object to write to.
+        """
+        if not isinstance(self.settings, ORCAMECPJobSettings):
+            return
+
+        s = self.settings
+        # Need at least one of (multiplicity1, multiplicity2) — the
+        # * xyz multiplicity (PES1) is inherited from project settings.
+        # PES2 multiplicity is the one that goes into %mecp Mult.
+        s.validate()
+
+        f.write("%mecp\n")
+        f.write(f"  Mult {s.multiplicity2}\n")
+        if s.moinp is not None:
+            f.write(f'  moinp "{os.path.basename(s.moinp)}"\n')
+        if s.broken_sym is not None:
+            values = self._format_mecp_values(s.broken_sym)
+            f.write(f"  brokenSym {values}\n")
+        for attr, keyword in (
+            ("casscf_nel", "casscf_nel"),
+            ("casscf_norb", "casscf_norb"),
+            ("casscf_mult", "casscf_mult"),
+            ("casscf_nroots", "casscf_nroots"),
+            ("casscf_bweight", "casscf_bweight"),
+        ):
+            value = getattr(s, attr)
+            if value is not None:
+                f.write(f"  {keyword} {self._format_mecp_values(value)}\n")
+        f.write("end\n")
+
+    @staticmethod
+    def _format_mecp_values(value):
+        if isinstance(value, (list, tuple)):
+            return ",".join(str(item) for item in value)
+        return str(value)
+
     def _write_constrained_atoms(self, f):
         """
         Write atomic constraints for frozen atoms.
@@ -980,12 +1148,19 @@ class ORCAInputWriter(InputWriter):
             f: File object to write to
         """
         molecule = self.job.molecule
-        if molecule.frozen_atoms:
+        mecp_maxiter = (
+            self.settings.maxiter
+            if isinstance(self.settings, ORCAMECPJobSettings)
+            else None
+        )
+        if molecule.frozen_atoms or mecp_maxiter is not None:
             f.write("%geom\n")
-            for i, val in enumerate(molecule.frozen_atoms):
+            if mecp_maxiter is not None:
+                f.write(f"  MaxIter {mecp_maxiter}\n")
+            for i, val in enumerate(molecule.frozen_atoms or []):
                 if val == -1:
                     f.write(f"  {{ C {i} C }}\n")  # ORCA is 0-indexed
-            if self.settings.invert_constraints:
+            if molecule.frozen_atoms and self.settings.invert_constraints:
                 f.write("  InvertConstraints True\n")
             f.write("end\n")
 

@@ -115,7 +115,7 @@ class ThermochemistryJobRunner(JobRunner):
             job: Thermochemistry job instance to configure
         """
         # Create scratch job directory
-        scratch_job_dir = os.path.join(self.scratch_dir, job.label)
+        scratch_job_dir = os.path.join(self.scratch_dir, job.execution_name)
         if not os.path.exists(scratch_job_dir):
             with suppress(FileExistsError):
                 os.makedirs(scratch_job_dir)
@@ -205,7 +205,7 @@ class ThermochemistryJobRunner(JobRunner):
             job.compute_thermochemistry()
             return 0  # Return 0 to indicate success
         except Exception as e:
-            with open(self.job_errfile, "w") as err:
+            with open(self.job_errfile, "w", encoding="utf-8") as err:
                 err.write(
                     f"Error during thermochemistry calculation: {str(e)}\n"
                 )

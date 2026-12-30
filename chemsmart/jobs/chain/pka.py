@@ -15,7 +15,11 @@ from chemsmart.jobs.chain.sampling import (
     select_crest_conformers,
 )
 from chemsmart.jobs.runner import decide_phase_transition, run_phase_jobs
-from chemsmart.utils.datasets import pka_job_species_outputs, pka_subjob_label
+from chemsmart.utils.datasets import (
+    pka_job_species_outputs,
+    pka_subjob_label,
+    regular_output_suffix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +151,8 @@ class PKaJob:
 
     def _prepare_pka_jobs(self):
         """Prepare CREST, gas-phase opt, and solvent SP jobs."""
+        if self.settings is None:
+            return
         prot_mol, conj_mol = self.settings.conjugate_pair_molecules(
             self.molecule
         )
@@ -312,7 +318,16 @@ class PKaJob:
                     self.sp_job_class,
                     molecule,
                     settings,
-                    self._subjob_label(species, "sp", index, num_conformers),
+                    self._subjob_label(
+                        species,
+                        (
+                            regular_output_suffix("sp", settings)
+                            if num_conformers == 1
+                            else "sp"
+                        ),
+                        index,
+                        num_conformers,
+                    ),
                     legacy_label=legacy_label,
                 )
             )
@@ -376,6 +391,7 @@ class PKaJob:
         launch another copy. The lock is removed when that run returns.
         """
         lock_path = self._reference_lock_path(job)
+        os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:

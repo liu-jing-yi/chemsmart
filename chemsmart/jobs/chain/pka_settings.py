@@ -16,6 +16,7 @@ _PKA_SHARED_IGNORE = {
     "skip_completed",
 }
 _PKA_SHARED_FIELDS = {
+    "charge",
     "concentration",
     "conjugate_base_charge",
     "conjugate_base_multiplicity",
@@ -70,7 +71,7 @@ def pka_kwargs_from_shared(
 
     solvent_model = kwargs.get("solvent_model")
     if solvent_model is None:
-        solvent_model = opt_settings.solvent_model
+        solvent_model = getattr(opt_settings, "solvent_model", None)
     if solvent_model is None and sp_settings is not None:
         solvent_model = sp_settings.solvent_model
     if solvent_model is None:
@@ -78,7 +79,7 @@ def pka_kwargs_from_shared(
 
     solvent_id = kwargs.get("solvent_id")
     if solvent_id is None:
-        solvent_id = opt_settings.solvent_id
+        solvent_id = getattr(opt_settings, "solvent_id", None)
     if solvent_id is None and sp_settings is not None:
         solvent_id = sp_settings.solvent_id
     if solvent_id is None:

@@ -152,11 +152,11 @@ class ORCApKaJob(PKaJob, ORCAJob):
             return pka_subjob_label(
                 self.label, species, stage, index, num_conformers
             )
-        if stage == "sp":
-            base = f"{base}_sp"
         if num_conformers > 1:
+            if stage == "sp":
+                base = f"{base}_sp"
             return f"{base}_c{index}"
-        return base
+        return f"{base}_{stage}"
 
     def _subjob_legacy_label(self, species, stage):
         if species == "HA":

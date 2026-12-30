@@ -25,9 +25,12 @@ from chemsmart.cli.thermochemistry.thermochemistry import (
     thermochemistry_cutoff_options,
     thermochemistry_temp_pressure_conc_options,
 )
+from chemsmart.cli.utils import job_label_from_context
 from chemsmart.io.file import PKaCDXFile
+from chemsmart.jobs.batch import set_job_batch_entry
 from chemsmart.utils.cli import MyCommand, MyGroup
 from chemsmart.utils.io import get_program_type_from_file
+from chemsmart.utils.labels import JobLabel
 
 logger = logging.getLogger(__name__)
 
@@ -718,15 +721,6 @@ def list_pka_preflight_sites(filename, color_code, mode):
     return resolve_pka_sites(filename, color_code=color_code, mode=mode)
 
 
-def _pka_submission_backend(ctx):
-    current = ctx
-    while current is not None:
-        if current.info_name in ("gaussian", "orca"):
-            return current.info_name
-        current = current.parent
-    return "gaussian"
-
-
 def _single_pka_job_label(ctx, filename):
     label = ctx.obj.get("label")
     if label:
@@ -735,14 +729,11 @@ def _single_pka_job_label(ctx, filename):
 
 
 def _fragment_pka_job_label(filename, fragment):
-    return f"{Path(str(filename)).stem}_frag{fragment}_pka"
-
-
-def _table_pka_job_label(filepath, backend):
-    label = Path(str(filepath)).stem
-    if backend == "orca":
-        return ensure_pka_label_suffix(label)
-    return label
+    return str(
+        JobLabel(
+            base=Path(str(filename)).stem, subcommand="pka", index=fragment
+        )
+    )
 
 
 def _preview_opt_settings(ctx):
@@ -888,9 +879,13 @@ def _rows_for_explicit_index(ctx, filename, proton_index, opt_settings):
     targets = _explicit_preflight_targets(ctx, filename)
     base_label = _single_pka_job_label(ctx, filename)
     multiple = len(targets) > 1
+    if multiple:
+        job_label = ctx.obj.get("job_label") or JobLabel(
+            base=Path(str(filename)).stem, subcommand="pka"
+        )
     rows = []
     for fragment, molecule in targets:
-        label = f"{base_label}_idx{fragment}" if multiple else base_label
+        label = str(job_label.indexed(fragment)) if multiple else base_label
         rows.append(
             _preflight_row_for_site(
                 ctx,
@@ -919,11 +914,10 @@ def _rows_for_submission_table(ctx, filename, color_code, mode, opt_settings):
     except (FileNotFoundError, ValueError) as exc:
         raise click.UsageError(str(exc)) from exc
 
-    backend = _pka_submission_backend(ctx)
     rows = []
     for number, entry in enumerate(entries, start=1):
         filepath = entry.filepath
-        label = _table_pka_job_label(filepath, backend)
+        label = ensure_pka_label_suffix(Path(filepath).stem)
         row_settings = copy.copy(opt_settings)
         row_settings.charge = int(entry.charge)
         row_settings.multiplicity = int(entry.multiplicity)
@@ -1271,9 +1265,9 @@ def _create_pka_jobs_from_molecules(
     shared,
     skip_completed,
     *,
+    batch_class,
     job_class,
     settings_builder,
-    label_for,
     program,
     **kwargs,
 ):
@@ -1286,7 +1280,7 @@ def _create_pka_jobs_from_molecules(
 
     jobs = []
     for idx, pka_mol in enumerate(pka_molecules, start=1):
-        label = label_for(f"{basename}_frag{idx}_pka")
+        label = _fragment_pka_job_label(filename, idx)
         try:
             molecule, proton_index, row_opt_settings = (
                 prepare_pka_submit_structure(
@@ -1318,24 +1312,32 @@ def _create_pka_jobs_from_molecules(
             skip_completed,
             **kwargs,
         )
-        charge = pka_mol.charge
-        if charge is None:
-            charge = pka_settings.charge
-        job._batch_entry = {
-            "filepath": str(filename),
-            "proton_index": pka_mol.proton_index,
-            "charge": int(charge),
-            "multiplicity": int(pka_settings.multiplicity),
-            "scheme": shared["scheme"],
-            "fragment_index": idx,
-            "label": label,
-        }
+        # Each array worker starts from the original fragment and protonates
+        # the free base itself. Preserve any explicit input charge override.
+        charge = int(pka_settings.charge) - int(bool(shared.get("pkb")))
+        set_job_batch_entry(
+            job,
+            {
+                "filepath": str(filename),
+                "proton_index": pka_mol.proton_index,
+                "charge": charge,
+                "multiplicity": int(pka_settings.multiplicity),
+                "scheme": shared["scheme"],
+                "fragment_index": idx,
+                "label": label,
+            },
+        )
         jobs.append(job)
 
     logger.info(
         f"Created {len(jobs)} {program} pKa jobs from multi-fragment CDXML"
     )
-    return jobs
+    return batch_class(
+        jobs=jobs,
+        label=f"{basename}_pka_batch",
+        jobrunner=jobrunner,
+        rewrite_cli=rewrite_pka_batch_cli_args,
+    )
 
 
 def submit_pka_jobs(
@@ -1344,6 +1346,7 @@ def submit_pka_jobs(
     proton_index,
     color_code,
     *,
+    batch_class,
     job_class,
     settings_builder,
     label_for,
@@ -1387,9 +1390,9 @@ def submit_pka_jobs(
             pka_molecules,
             shared,
             skip_completed,
+            batch_class=batch_class,
             job_class=job_class,
             settings_builder=settings_builder,
-            label_for=label_for,
             program=program,
             **kwargs,
         )
@@ -1416,22 +1419,31 @@ def submit_pka_jobs(
     log_pka_job_settings(pka_settings, proton_index, shared)
 
     jobrunner = ctx.obj["jobrunner"]
-    label = label_for(ctx.obj["label"])
+    job_label = job_label_from_context(ctx)
+    if label_for(str(job_label)) != str(job_label):
+        job_label = job_label.with_parts("pka")
+    label = str(job_label)
     molecule_indices = ctx.obj.get("molecule_indices")
     if len(molecules) > 1 and molecule_indices:
         logger.info(f"Creating {len(molecules)} {program} pKa jobs")
-        return [
+        jobs = [
             _make_pka_job(
                 job_class,
                 mol,
                 pka_settings,
-                f"{label}_idx{idx}",
+                str(job_label.indexed(idx)),
                 jobrunner,
                 skip_completed,
                 **kwargs,
             )
             for mol, idx in zip(molecules, molecule_indices)
         ]
+        return batch_class(
+            jobs=jobs,
+            label=f"{label}_batch",
+            jobrunner=jobrunner,
+            rewrite_cli=rewrite_pka_batch_cli_args,
+        )
 
     return _make_pka_job(
         job_class,
@@ -1450,18 +1462,16 @@ def batch_pka_jobs(
     proton_index,
     color_code,
     *,
+    batch_class,
     job_class,
     settings_builder,
-    label_for,
-    submit_command,
     program,
     **kwargs,
 ):
     """Create pKa jobs from a submission table or a multi-molecule CDXML.
 
     Only the first proton-exchange row keeps the reference acid. Later
-    rows use the direct cycle. *settings_builder* and *label_for* match
-    :func:`submit_pka_jobs`.
+    rows use the direct cycle.
     """
     shared = ctx.obj["pka_shared"]
     if print_pka_preview(ctx):
@@ -1482,22 +1492,18 @@ def batch_pka_jobs(
             pka_molecules,
             shared,
             skip_completed,
+            batch_class=batch_class,
             job_class=job_class,
             settings_builder=settings_builder,
-            label_for=label_for,
             program=program,
             **fragment_kwargs,
         )
-
-    def invoke_submit(ctx, **invoke_kwargs):
-        return ctx.invoke(submit_command, **invoke_kwargs)
 
     if is_pka_cdxml_input(input_table_path):
         return batch_pka_jobs_from_cdxml(
             ctx,
             skip_completed,
             create_fragment_jobs,
-            invoke_submit,
             **kwargs,
         )
 
@@ -1513,6 +1519,7 @@ def batch_pka_jobs(
         raise click.UsageError(str(exc)) from exc
 
     logger.info(f"Found {len(entries)} entries in table")
+    require_pka_batch_size(len(entries), unit="table rows")
     _require_batch_reference_options(shared)
 
     project_settings, opt_settings = _pka_opt_settings(ctx, mode="batch")
@@ -1532,7 +1539,7 @@ def batch_pka_jobs(
             )
         except ValueError as exc:
             raise click.UsageError(str(exc)) from exc
-        label = label_for(Path(filepath).stem)
+        label = ensure_pka_label_suffix(Path(filepath).stem)
         input_proton_index = row_proton_index
         input_charge = int(entry.charge)
 
@@ -1567,28 +1574,142 @@ def batch_pka_jobs(
             skip_completed,
             **kwargs,
         )
-        job._batch_entry = {
-            "filepath": str(filepath),
-            "proton_index": input_proton_index,
-            "charge": input_charge,
-            "multiplicity": int(entry.multiplicity),
-            "scheme": row_shared["scheme"],
-            "label": label,
-        }
+        set_job_batch_entry(
+            job,
+            {
+                "filepath": str(filepath),
+                "proton_index": input_proton_index,
+                "charge": input_charge,
+                "multiplicity": int(entry.multiplicity),
+                "scheme": row_shared["scheme"],
+                "label": label,
+            },
+        )
         jobs.append(job)
 
     logger.info(f"Created {len(jobs)} {program} pKa jobs from table")
-    return jobs
+    return batch_class(
+        jobs=jobs,
+        label=f"{Path(input_table_path).stem}_pka_batch",
+        jobrunner=jobrunner,
+        rewrite_cli=rewrite_pka_batch_cli_args,
+    )
+
+
+def require_pka_batch_size(count, *, unit="entries"):
+    """Require at least two items for ``pka batch`` mode.
+
+    Args:
+        count: Number of table rows or CDXML fragments.
+        unit: Noun used in the error message (e.g. ``"table rows"``).
+    """
+    if count >= 2:
+        return
+    raise click.UsageError(
+        f"pka batch requires at least 2 {unit}; got {count}. "
+        "Use 'pka submit' for a single molecule."
+    )
+
+
+def rewrite_pka_batch_cli_args(cli_args, batch_entry):
+    """Rewrite a shared ``pka batch`` CLI into a single-row ``pka submit``.
+
+    Starts from the shared batch-entry rewriter (filepath, index, label),
+    then applies pKa-only changes: ``batch`` → ``submit``, row
+    charge/multiplicity, ``--proton-index``, scheme, and drop reference
+    options for the direct scheme.
+    """
+    from chemsmart.jobs.batch import (
+        patch_cli_option,
+        rewrite_batch_cli_args,
+    )
+
+    if not batch_entry:
+        return list(cli_args)
+
+    args = rewrite_batch_cli_args(cli_args, batch_entry, job_token="pka")
+
+    if "batch" in args:
+        args[args.index("batch")] = "submit"
+
+    # Engine-level options belong under gaussian/orca (before ``pka``).
+    engine_insert_before = "pka"
+    # pKa-group options belong under ``pka`` (before ``submit``).
+    pka_insert_before = "submit" if "submit" in args else None
+
+    if "charge" in batch_entry and batch_entry["charge"] is not None:
+        patch_cli_option(
+            args,
+            long_opt="--charge",
+            short_opt="-c",
+            value=str(batch_entry["charge"]),
+            insert_before=engine_insert_before,
+        )
+
+    if (
+        "multiplicity" in batch_entry
+        and batch_entry["multiplicity"] is not None
+    ):
+        patch_cli_option(
+            args,
+            long_opt="--multiplicity",
+            short_opt="-m",
+            value=str(batch_entry["multiplicity"]),
+            insert_before=engine_insert_before,
+        )
+
+    proton_index = batch_entry.get("proton_index")
+    if proton_index is not None:
+        patch_cli_option(
+            args,
+            long_opt="--proton-index",
+            short_opt="-pi",
+            value=str(proton_index),
+            drop={"--proton-index", "-pi"},
+            insert_after="submit" if "submit" in args else None,
+        )
+
+    batch_scheme = batch_entry.get("scheme")
+    if batch_scheme is not None:
+        patch_cli_option(
+            args,
+            long_opt="--scheme",
+            short_opt="-s",
+            value=str(batch_scheme),
+            insert_before=pka_insert_before,
+        )
+        if batch_scheme == "direct":
+            patch_cli_option(
+                args,
+                drop={
+                    "--reference",
+                    "-r",
+                    "--reference-proton-index",
+                    "-rpi",
+                    "--reference-color-code",
+                    "-rcc",
+                    "--reference-charge",
+                    "-rc",
+                    "--reference-multiplicity",
+                    "-rm",
+                    "--reference-conjugate-base-charge",
+                    "--reference-conjugate-base-multiplicity",
+                },
+            )
+
+    return args
 
 
 def batch_pka_jobs_from_cdxml(
     ctx,
     skip_completed,
     create_jobs_fn,
-    invoke_submit_fn,
     **kwargs,
 ):
-    """Create pKa jobs from a CDXML batch input via coloured-proton detection."""
+    """Create pKa jobs from a multi-molecule CDXML batch input.
+
+    Single-fragment CDXML files are rejected; use ``pka submit`` instead.
+    """
     filename = ctx.obj.get("filename")
     shared = ctx.obj["pka_shared"]
     proton_index, color_code = resolve_pka_submit_proton_options(ctx)
@@ -1602,20 +1723,14 @@ def batch_pka_jobs_from_cdxml(
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
 
-    if pka_molecules is not None:
-        if len(pka_molecules) > 1:
-            click.echo(CHEMDRAW_MOLECULAR_FRAGMENT_WARNING)
-        return create_jobs_fn(
-            ctx, pka_molecules, shared, skip_completed, **kwargs
+    if pka_molecules is None:
+        raise click.UsageError(
+            "pka batch requires a multi-molecule CDXML file; "
+            "got a single fragment. Use 'pka submit' for a single molecule."
         )
 
-    return invoke_submit_fn(
-        ctx,
-        skip_completed=skip_completed,
-        proton_index=proton_index,
-        color_code=color_code,
-        **kwargs,
-    )
+    click.echo(CHEMDRAW_MOLECULAR_FRAGMENT_WARNING)
+    return create_jobs_fn(ctx, pka_molecules, shared, skip_completed, **kwargs)
 
 
 def resolve_pka_submit_proton_options(ctx, proton_index=None, color_code=None):

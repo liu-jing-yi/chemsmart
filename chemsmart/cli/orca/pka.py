@@ -25,6 +25,7 @@ from chemsmart.cli.pka import (
     ensure_pka_label_suffix,
     submit_pka_jobs,
 )
+from chemsmart.jobs.orca.batch import ORCABatchJob
 from chemsmart.jobs.orca.settings import ORCApKaJobSettings
 from chemsmart.utils.cli import MyCommand, MyGroup
 
@@ -96,6 +97,7 @@ def submit(ctx, skip_completed, proton_index, color_code, **kwargs):
         skip_completed,
         proton_index,
         color_code,
+        batch_class=ORCABatchJob,
         job_class=_orca_job_class(),
         settings_builder=_orca_pka_settings,
         label_for=ensure_pka_label_suffix,
@@ -128,10 +130,9 @@ def batch(ctx, skip_completed, proton_index, color_code, **kwargs):
         skip_completed,
         proton_index,
         color_code,
+        batch_class=ORCABatchJob,
         job_class=_orca_job_class(),
         settings_builder=_orca_pka_settings,
-        label_for=ensure_pka_label_suffix,
-        submit_command=submit,
         program="ORCA",
         **kwargs,
     )

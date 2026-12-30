@@ -50,7 +50,7 @@ most_stable_mass_numbers = {
 
 def parse_isotope_file(filename):
     isotopes = {}
-    with open(filename, "r") as f:
+    with open(filename, "r", encoding="utf-8") as f:
         lines = f.readlines()
 
     for line in lines:
@@ -117,13 +117,13 @@ def parse_isotope_file(filename):
     return isotopes
 
 
-if __name__ == "__main__":
-    input_file = Path(__file__).parent / "../utils/isotopes.txt"
-    output_file = Path(__file__).parent / "../utils/isotopes_data.py"
+def generate_isotope_data_file(input_file, output_file):
+    """Parse ``input_file`` and write the ``isotopes`` dict literal to
+    ``output_file`` as an importable Python module."""
 
     isotopes = parse_isotope_file(input_file)
 
-    with open(output_file, "w") as f:
+    with open(output_file, "w", encoding="utf-8") as f:
         f.write('''"""Isotope data extracted from NIST public website.
 
     Source data has been compiled by NIST:
@@ -174,3 +174,9 @@ isotopes = {\n''')
                 )
             f.write("    },\n")
         f.write("}\n")
+
+
+if __name__ == "__main__":
+    input_file = Path(__file__).parent / "../utils/isotopes.txt"
+    output_file = Path(__file__).parent / "../utils/isotopes_data.py"
+    generate_isotope_data_file(input_file, output_file)

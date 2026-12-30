@@ -24,6 +24,7 @@ from chemsmart.cli.pka import (
     configure_pka_submission,
     submit_pka_jobs,
 )
+from chemsmart.jobs.gaussian.batch import GaussianBatchJob
 from chemsmart.jobs.gaussian.pka import GaussianpKaJob
 from chemsmart.jobs.gaussian.settings import GaussianpKaJobSettings
 from chemsmart.utils.cli import MyCommand, MyGroup
@@ -86,13 +87,14 @@ def submit(ctx, skip_completed, proton_index, color_code, **kwargs):
 
     Returns:
         GaussianpKaJob: Single job when one molecule is processed.
-        list[GaussianpKaJob]: List of jobs when multiple molecules detected.
+        GaussianBatchJob: Batch of selected structures.
     """
     return submit_pka_jobs(
         ctx,
         skip_completed,
         proton_index,
         color_code,
+        batch_class=GaussianBatchJob,
         job_class=GaussianpKaJob,
         settings_builder=_gaussian_pka_settings,
         label_for=_gaussian_pka_label,
@@ -117,10 +119,9 @@ def batch(ctx, skip_completed, proton_index, color_code, **kwargs):
         skip_completed,
         proton_index,
         color_code,
+        batch_class=GaussianBatchJob,
         job_class=GaussianpKaJob,
         settings_builder=_gaussian_pka_settings,
-        label_for=_gaussian_pka_label,
-        submit_command=submit,
         program="Gaussian",
         **kwargs,
     )
