@@ -59,7 +59,7 @@ project or CLI).
 
 Sampling is off by default. Pass ``--sampling`` on the ``pka`` group. ``-N`` / ``--num-conformers`` (default ``1``) must
 appear **after** ``pka``; it is distinct from ``chemsmart run/sub -n/--num-cores``. ``N = 1`` uses ``crest_best.xyz``
-and keeps legacy DFT filenames without ``_c1``. ``N > 1`` takes the N lowest frames of ``crest_conformers.xyz``. Each
+and keeps legacy DFT filenames without ``_c1``. ``N > 1`` takes up to N frames from ``crest_conformers.xyz``. Each
 selected conformer then receives one gas-phase opt+freq job and one matching solvent single-point:
 
 .. code:: text
@@ -70,7 +70,8 @@ selected conformer then receives one gas-phase opt+freq job and one matching sol
        -> N conformer solution free energies
        -> one ensemble effective free energy
 
-Gas and solvent outputs must form matching pairs. CREST failure falls back to the input geometry. See
+Each requested CREST search must terminate normally and yield usable coordinates before DFT starts. If fewer than N
+conformers are available, CHEMSMART uses the available set. Gas and solvent outputs must form matching pairs. See
 :ref:`pka-crest-sampling`.
 
 .. code:: bash

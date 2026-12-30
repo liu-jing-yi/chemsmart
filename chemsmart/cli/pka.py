@@ -222,8 +222,8 @@ def click_pka_shared_options(f):
         default=False,
         type=bool,
         help=(
-            "Enable CREST conformational sampling before DFT for HA, A-, "
-            "and, when set, the reference acid. Off by default."
+            "Require normal CREST termination and usable conformers for "
+            "both target and any reference species before DFT. Off by default."
         ),
     )
     @click.option(
@@ -233,7 +233,7 @@ def click_pka_shared_options(f):
         default=1,
         show_default=True,
         help=(
-            "Number of lowest-energy CREST conformers per sampled "
+            "Maximum number of lowest-energy CREST conformers per sampled "
             "species. Distinct from -n/--num-cores. Each conformer gets "
             "one gas-phase opt+freq job and one matching solvent "
             "single-point. N = 1 keeps legacy filenames without _c1. "

@@ -44,7 +44,7 @@ CHEMSMART provides pKa workflows in two separate stages:
 
 -  The run command exits with a nonzero status if a required target or reference optimization or single-point
    calculation fails or remains incomplete. In a Slurm array, each task reports its own status. Other tasks can
-   continue. A successful exit does not certify the absence of imaginary frequencies or successful CREST sampling.
+   continue. A successful exit does not certify the absence of imaginary frequencies in optimized structures.
 
 -  A single structure yields one job (``pka submit``). ``pka batch`` requires a CSV table or multi-molecule CDXML with
    **at least two** rows or fragments; use ``submit`` for a single molecule.
@@ -53,9 +53,9 @@ CHEMSMART provides pKa workflows in two separate stages:
    runs.
 
 -  Optional CREST conformational sampling is off by default (``--sampling``). Pass ``-N`` / ``--num-conformers`` on the
-   ``pka`` group (after ``pka``, not on ``run`` / ``sub``). ``-N`` is the number of CREST conformers that each receive a
-   gas-phase opt+freq and a matching solvent single-point. It is not ``-n`` / ``--num-cores``. See
-   :ref:`pka-crest-sampling`.
+   ``pka`` group to set the maximum number of conformers per species. Each receives a gas-phase optimization with
+   frequencies and a matching solvent single point. Use ``-n`` / ``--num-cores`` on ``run`` or ``sub`` to set the CPU
+   core count. See :ref:`pka-crest-sampling`.
 
 **Output analysis**
 
@@ -230,15 +230,15 @@ solvent single-point. Those jobs keep legacy filenames and do not add ``_c1``.
 
 -  ``--sampling`` / ``--no-sampling`` — run CREST on HA and A⁻ before DFT. Default: off. When a reference acid is
    configured, HRef and Ref⁻ are sampled as well.
--  ``-N`` / ``--num-conformers`` — number of lowest-energy CREST conformers to take into DFT (must be ``>= 1``; default
-   ``1``). Values greater than 1 require ``--sampling``.
+-  ``-N`` / ``--num-conformers`` — maximum number of CREST conformers per species (must be ``>= 1``; default ``1``).
+   Values greater than 1 require ``--sampling``.
 
 Place ``-N`` **after** ``pka``.
 
 **Geometry selection**
 
 -  ``N = 1``: use ``crest_best.xyz`` (else the first frame of energy-sorted ``crest_conformers.xyz``).
--  ``N > 1``: use the first N frames of energy-sorted ``crest_conformers.xyz``.
+-  ``N > 1``: use up to N frames of energy-sorted ``crest_conformers.xyz``.
 
 CREST is gas-phase unless a CREST project YAML (the same ``-p`` name as Gaussian/ORCA, when present) already sets a
 solvent. The HA / A⁻ pair is built **before** sampling, so atom order after CREST does not matter.
@@ -260,11 +260,12 @@ Gas-phase and solvent outputs must form a matching pair: the same count, in conf
 ``c10``). A mismatch raises an error that names the species and both counts. Analysis does not drop later conformers
 when ensemble files exist.
 
-Parent completion requires DFT opt+SP only; CREST is best-effort.
+With ``--sampling``, CREST must terminate normally for both target species and both reference species when a reference
+is specified. Each search must yield at least one usable geometry. If a search fails or its coordinates are missing or
+unreadable, the task exits with a nonzero status before DFT starts. CHEMSMART never substitutes the input geometry.
 
-If CREST has not finished, the serial pKa job waits (same as opt/SP phases) so HPC resubmits can continue. After CREST
-terminates abnormally or completes without usable geometries, CHEMSMART logs a warning and falls back to the input
-geometry (or the shorter available conformer set).
+A normal search can yield fewer conformers than requested. CHEMSMART uses the available set and reports the count. Keep
+the CREST logs and coordinates alongside the DFT results so that a restart can verify sampling.
 
 **Analysis**
 

@@ -319,13 +319,14 @@ def _make_crest_search_job(molecule, jobrunner, label="ha_crest"):
 
 
 @pytest.mark.parametrize("backend", ["gaussian", "orca"])
-@pytest.mark.parametrize("stage", ["opt", "sp"])
+@pytest.mark.parametrize("stage", ["crest", "opt", "sp"])
 def test_pka_array_task_exit_status(
     backend, stage, tmp_path, monkeypatch, setup_sub_pka_batch_test, capsys
 ):
     """Replay two Slurm tasks through the generated script and real CLI."""
     import runpy
 
+    from chemsmart.jobs.crest.conformers import CRESTConformerSearchJob
     from chemsmart.jobs.gaussian.pka import GaussianpKaJob
     from chemsmart.jobs.orca.pka import ORCApKaJob
     from chemsmart.settings.submitters import ArrayRunScript
@@ -347,6 +348,7 @@ def test_pka_array_task_exit_status(
             "pka",
             "-s",
             "direct",
+            *(["--sampling"] if stage == "crest" else []),
             "batch",
         ],
     )
@@ -357,16 +359,20 @@ def test_pka_array_task_exit_status(
     ArrayRunScript(task_cli=tasks, filename=script).write()
     job_cls = GaussianpKaJob if backend == "gaussian" else ORCApKaJob
     first, second = submitted_pka_child_jobs(captured)
-    failed_job = first.opt_jobs[0] if stage == "opt" else first.sp_jobs[0]
+    failed_job = getattr(first, f"{stage}_jobs")[0]
     calls = []
 
     def run_child(child, **kwargs):
         calls.append(child.label)
+        if child.PROGRAM == "crest":
+            _write_crest_main_out(child.outputfile)
+            child.molecule.write_xyz(child.best_file, mode="w")
         # A stale success marker must never hide an explicit engine failure.
         child.is_complete = lambda: True
         if child.label == failed_job.label:
             raise JobFailedError("simulated engine failure")
 
+    monkeypatch.setattr(CRESTConformerSearchJob, "_run", run_child)
     monkeypatch.setattr(job_cls.opt_job_class, "_run", run_child)
     monkeypatch.setattr(job_cls.sp_job_class, "_run", run_child)
     monkeypatch.delenv("CHEMSMART_TASK_ID", raising=False)
@@ -376,7 +382,7 @@ def test_pka_array_task_exit_status(
         runpy.run_path(str(script), run_name="__main__")
     assert failed.value.code == 1
     assert "simulated engine failure" in capsys.readouterr().err
-    expected = [] if stage == "opt" else [job.label for job in first.opt_jobs]
+    expected = [job.label for job in first.opt_jobs] if stage == "sp" else []
     assert calls == [*expected, failed_job.label]
     calls.clear()
 
@@ -384,7 +390,10 @@ def test_pka_array_task_exit_status(
     with pytest.raises(SystemExit) as succeeded:
         runpy.run_path(str(script), run_name="__main__")
     assert succeeded.value.code == 0
-    assert calls == [job.label for job in second.opt_jobs + second.sp_jobs]
+    assert calls == [
+        job.label
+        for job in second.crest_jobs + second.opt_jobs + second.sp_jobs
+    ]
 
 
 class TestSharedReferenceJobs:
@@ -504,6 +513,8 @@ class TestSharedReferenceJobs:
             assert self.jobrunner.PROGRAM == "crest"
             Path(self.xyzfile).parent.mkdir(parents=True, exist_ok=True)
             Path(self.xyzfile).write_text("")
+            _write_crest_main_out(self.outputfile)
+            self.molecule.write_xyz(self.best_file, mode="w")
 
         monkeypatch.setattr(Job, "run", _fake_run)
 
@@ -549,17 +560,16 @@ class TestSharedReferenceJobs:
         assert calls.count("pyridinium_reference_HRef_crest") == 1
         assert calls.count("pyridinium_reference_Ref_crest") == 1
 
-        def _conformers(crest_job, num_conformers, fallback_molecule):
-            return [fallback_molecule]
-
-        monkeypatch.setattr(
-            "chemsmart.jobs.chain.pka.select_crest_conformers",
-            _conformers,
+        for job in (first, second):
+            selected = job._selected_crest_conformers()
+            assert [len(group) for group in selected] == [1, 1, 1, 1]
+        _write_crest_main_out(
+            first.ref_acid_crest_job.outputfile, normal=False
         )
-        assert first._selected_crest_conformers() is None
-        first.ref_acid_crest_job.is_complete = lambda: True
-        first.ref_conjugate_base_crest_job.is_complete = lambda: True
-        assert first._selected_crest_conformers() is not None
+        with pytest.raises(
+            JobFailedError, match=first.ref_acid_crest_job.label
+        ):
+            second._selected_crest_conformers()
 
     def test_sibling_waits_for_running_reference_crest(
         self, tmp_path, monkeypatch, gaussian_jobrunner_no_scratch
@@ -864,7 +874,7 @@ class TestPkaCrestSampling:
             pka_subjob_label("mol_pka", "A", "sp", 2, 3) == "mol_pka_A_sp_c2"
         )
 
-    def test_select_crest_conformers_waits_when_output_missing(
+    def test_select_crest_conformers_rejects_missing_output(
         self, temporary_working_dir, water_molecule, crest_jobrunner_no_scratch
     ):
         from chemsmart.jobs.chain.sampling import select_crest_conformers
@@ -872,7 +882,8 @@ class TestPkaCrestSampling:
         crest_job = _make_crest_search_job(
             water_molecule, crest_jobrunner_no_scratch
         )
-        assert select_crest_conformers(crest_job, 1, water_molecule) is None
+        with pytest.raises(JobFailedError, match=crest_job.label):
+            select_crest_conformers(crest_job, 1, water_molecule)
 
     def test_missing_crest_output_cannot_report_a_completed_cycle(
         self,
@@ -894,56 +905,154 @@ class TestPkaCrestSampling:
             "_run_opt_jobs",
             lambda: pytest.fail("Unexpected optimization"),
         )
-        with pytest.raises(JobFailedError, match="CREST jobs incomplete"):
+        with pytest.raises(
+            JobFailedError, match=job.protonated_crest_job.label
+        ):
             job.run()
 
-    def test_select_crest_conformers_missing_xyz_falls_back(
+    @pytest.mark.parametrize("count", [1, 3])
+    @pytest.mark.parametrize(
+        "case", ["failed", "missing", "corrupt", "empty", "truncated", "io"]
+    )
+    def test_sampling_rejects_unusable_crest_results(
         self,
-        temporary_working_dir,
+        tmp_path,
+        monkeypatch,
         water_molecule,
         crest_jobrunner_no_scratch,
-        caplog,
+        count,
+        case,
     ):
-        import logging
-
+        from chemsmart.io.molecules.structure import Molecule
         from chemsmart.jobs.chain.sampling import select_crest_conformers
 
-        water_molecule.charge = 0
-        water_molecule.multiplicity = 1
-        crest_job = _make_crest_search_job(
+        monkeypatch.chdir(tmp_path)
+        job = _make_crest_search_job(
             water_molecule, crest_jobrunner_no_scratch
         )
-        _write_crest_main_out(crest_job.outputfile, normal=True)
-        with caplog.at_level(logging.WARNING):
-            selected = select_crest_conformers(crest_job, 1, water_molecule)
-        assert len(selected) == 1
-        assert selected[0].positions == pytest.approx(water_molecule.positions)
-        assert selected[0].charge == 0
-        assert "input" in caplog.text.lower()
+        _write_crest_main_out(job.outputfile, normal=case != "failed")
+        if case != "missing":
+            # Neither partial results nor a second file may hide a failed read.
+            water_molecule.write_xyz(job.best_file, mode="w")
+            water_molecule.write_xyz(job.conformers_file, mode="w")
+        preferred = Path(job.best_file if count == 1 else job.conformers_file)
+        if case == "corrupt":
+            preferred.write_text("invalid XYZ header\n")
+        elif case == "empty":
+            preferred.write_text("")
+        elif case == "truncated":
+            preferred.write_text("3\nwater\nO 0 0 0\nH 0 0 1\n")
+        elif case == "io":
 
-    def test_select_crest_conformers_abnormal_termination_falls_back(
+            def fail_read(*args, **kwargs):
+                raise OSError(5, "Input/output error")
+
+            monkeypatch.setattr(Molecule, "from_filepath", fail_read)
+
+        with pytest.raises(JobFailedError, match=job.label) as err:
+            select_crest_conformers(job, count, water_molecule)
+        if case == "failed":
+            assert "did not terminate normally" in str(err.value)
+        elif case == "io":
+            assert "Input/output error" in str(err.value)
+
+    @pytest.mark.parametrize("backend", ["gaussian", "orca"])
+    @pytest.mark.parametrize("reference", [False, True])
+    def test_failed_sampling_blocks_dft_and_cached_completion(
         self,
-        temporary_working_dir,
+        tmp_path,
+        monkeypatch,
         water_molecule,
-        crest_jobrunner_no_scratch,
-        caplog,
+        gaussian_jobrunner_no_scratch,
+        orca_jobrunner_no_scratch,
+        backend,
+        reference,
     ):
-        import logging
+        monkeypatch.chdir(tmp_path)
+        runner = (
+            gaussian_jobrunner_no_scratch
+            if backend == "gaussian"
+            else orca_jobrunner_no_scratch
+        )
+        ref = tmp_path / "ref.xyz"
+        water_molecule.write_xyz(str(ref), mode="w")
+        job = _direct_pka_job(
+            backend,
+            water_molecule,
+            runner,
+            sampling=True,
+            scheme="proton exchange",
+            reference_file=str(ref),
+            reference_proton_index=_first_hydrogen_index(water_molecule),
+        )
+        for child in (
+            job.opt_jobs + job.sp_jobs + job.ref_opt_jobs + job.ref_sp_jobs
+        ):
+            child.is_complete = lambda: True
+        for child in job.crest_jobs + job.ref_crest_jobs:
+            _write_crest_main_out(child.outputfile)
+            child.molecule.write_xyz(child.best_file, mode="w")
+        assert job.is_complete()
+        bad = job.ref_crest_jobs[-1] if reference else job.crest_jobs[-1]
+        Path(bad.best_file).unlink()
+        assert not job.is_complete()
+        bad.molecule.write_xyz(bad.best_file, mode="w")
+        _write_crest_main_out(bad.outputfile, normal=False)
+        assert not job.is_complete()
 
+        def failed_search():
+            raise JobFailedError("simulated CREST failure")
+
+        monkeypatch.setattr(bad, "run", failed_search)
+        monkeypatch.setattr(
+            job, "_run_opt_jobs", lambda: pytest.fail("Unexpected DFT")
+        )
+        with pytest.raises(
+            JobFailedError, match="simulated CREST failure"
+        ) as err:
+            job.run()
+        assert bad.label in str(err.value)
+        assert not Path(job._reference_lock_path(bad)).exists()
+
+    @pytest.mark.parametrize(
+        "species, expected", [("styrene", 1), ("octane", 3)]
+    )
+    def test_sampling_real_crest_ensembles(
+        self,
+        species,
+        expected,
+        crest_outputs_directory,
+        crest_jobrunner_no_scratch,
+        tmp_path,
+        monkeypatch,
+    ):
+        import shutil
+
+        from chemsmart.io.molecules.structure import Molecule
         from chemsmart.jobs.chain.sampling import select_crest_conformers
 
-        water_molecule.charge = 1
-        water_molecule.multiplicity = 1
-        crest_job = _make_crest_search_job(
-            water_molecule, crest_jobrunner_no_scratch, label="failed_crest"
+        monkeypatch.chdir(tmp_path)
+        folder = Path(crest_outputs_directory) / f"{species}_conformers"
+        source = Molecule.from_filepath(folder / "crest_input_copy.xyz")
+        source.charge, source.multiplicity = 0, 1
+        job = _make_crest_search_job(source, crest_jobrunner_no_scratch)
+        Path(job.folder).mkdir()
+        shutil.copyfile(folder / f"{species}_conformers.out", job.outputfile)
+        shutil.copyfile(folder / "crest_conformers.xyz", job.conformers_file)
+        shutil.copyfile(folder / "crest_best.xyz", job.best_file)
+        selected = select_crest_conformers(job, 3, source)
+        assert len(selected) == expected
+        assert all(
+            (mol.charge, mol.multiplicity) == (0, 1) for mol in selected
         )
-        _write_crest_main_out(crest_job.outputfile, normal=False)
-        with caplog.at_level(logging.WARNING):
-            selected = select_crest_conformers(crest_job, 1, water_molecule)
-        assert len(selected) == 1
-        assert selected[0].positions == pytest.approx(water_molecule.positions)
-        assert selected[0].charge == 1
-        assert "did not terminate normally" in caplog.text
+        if expected == 1:
+            Path(job.conformers_file).unlink()
+            assert len(select_crest_conformers(job, 3, source)) == 1
+        else:
+            # A complete first frame can mask loss of the rest of an ensemble.
+            selected[0].write_xyz(job.conformers_file, mode="w")
+            with pytest.raises(JobFailedError, match="incomplete ensemble"):
+                select_crest_conformers(job, 3, source)
 
     def test_select_crest_conformers_fewer_than_n_uses_available(
         self,
@@ -976,7 +1085,6 @@ class TestPkaCrestSampling:
     def test_select_crest_conformers_slices_fixture_ensemble(
         self,
         temporary_working_dir,
-        water_molecule,
         crest_jobrunner_no_scratch,
         multiple_molecules_xyz_file,
     ):
@@ -985,17 +1093,18 @@ class TestPkaCrestSampling:
         from chemsmart.io.molecules.structure import Molecule
         from chemsmart.jobs.chain.sampling import select_crest_conformers
 
-        water_molecule.charge = 0
-        water_molecule.multiplicity = 1
+        source = Molecule.from_filepath(multiple_molecules_xyz_file, index="1")
+        source.charge = 0
+        source.multiplicity = 1
         crest_job = _make_crest_search_job(
-            water_molecule, crest_jobrunner_no_scratch, label="ens_crest"
+            source, crest_jobrunner_no_scratch, label="ens_crest"
         )
         _write_crest_main_out(crest_job.outputfile, normal=True)
         shutil.copy(
             multiple_molecules_xyz_file,
             Path(crest_job.folder) / "crest_conformers.xyz",
         )
-        selected = select_crest_conformers(crest_job, 3, water_molecule)
+        selected = select_crest_conformers(crest_job, 3, source)
         expected = Molecule.from_filepath(
             multiple_molecules_xyz_file, index=":", return_list=True
         )[:3]
@@ -1088,6 +1197,7 @@ class TestPkaCrestSampling:
         _write_crest_main_out(a_crest.outputfile, normal=True)
         best_path = Path(ha_crest.folder) / "crest_best.xyz"
         shifted.write_xyz(str(best_path), mode="w")
+        a_crest.molecule.write_xyz(a_crest.conformers_file, mode="w")
 
         selected = job._selected_crest_conformers()
         assert selected is not None

@@ -3,6 +3,10 @@
 import logging
 import os
 
+import numpy as np
+
+from chemsmart.jobs.job import JobFailedError
+
 logger = logging.getLogger(__name__)
 
 
@@ -44,46 +48,76 @@ def build_pka_crest_job(molecule, label, settings, parent_job):
     return job
 
 
-def select_crest_conformers(crest_job, num_conformers, fallback_molecule):
-    """Select CREST geometries for DFT, or fall back to the input molecule.
+def select_crest_conformers(crest_job, num_conformers, source_molecule):
+    """Read up to N conformers from a normally terminated pKa search.
 
-    If CREST has not written an output file yet, return ``None`` so the
-    caller can halt and wait (HPC resubmit). After CREST has terminated
-    (normally or abnormally), always return a non-empty list: selected
-    conformers, a shorter available set, or ``[fallback_molecule]``.
-
-    ``N == 1`` uses ``crest_best.xyz`` (else the first frame of
-    ``crest_conformers.xyz``). ``N > 1`` uses the N lowest frames of
-    energy-sorted ``crest_conformers.xyz``. Charge and multiplicity are
-    copied from ``fallback_molecule``.
-
-    Args:
-        crest_job: CREST job whose folder is parsed.
-        num_conformers (int): Number of conformers requested (``N >= 1``).
-        fallback_molecule: Input HA or A- geometry used if extraction fails.
-
-    Returns:
-        list or None: Selected molecules, or ``None`` if CREST has not
-        finished.
+    The source supplies charge and multiplicity, never coordinates. Read the
+    job's own log and XYZ files directly so an I/O error cannot be mistaken
+    for a short ensemble by the best-effort CREST output properties.
     """
-    if num_conformers is None or num_conformers < 1:
-        num_conformers = 1
+    from chemsmart.io.crest.file import CRESTMainOut
+    from chemsmart.io.molecules.structure import Molecule
 
+    count = max(num_conformers or 1, 1)
+    path = crest_job.outputfile
     try:
-        if not os.path.exists(crest_job.outputfile):
-            logger.info(
-                f"CREST job {crest_job.label} has not finished; waiting."
+        log = CRESTMainOut(path)
+        if not log.normal_termination:
+            raise JobFailedError(
+                f"CREST job {crest_job.label} did not terminate normally. "
+                f"See {path}."
             )
-            return None
-        return _select_pka_crest_conformers(
-            crest_job, num_conformers, fallback_molecule
-        )
-    except Exception as exc:
+
+        path = crest_job.best_file if count == 1 else crest_job.conformers_file
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            if count == 1:
+                path = crest_job.conformers_file
+            elif log.num_conformers in (None, 1):
+                path = crest_job.best_file
+            else:
+                raise
+        conformers = Molecule.from_filepath(path, index=":", return_list=True)
+        if not conformers:
+            raise ValueError("no usable conformers")
+        if path == crest_job.best_file and len(conformers) != 1:
+            raise ValueError("expected one geometry in crest_best.xyz")
+        if (
+            path == crest_job.conformers_file
+            and log.num_conformers is not None
+            and len(conformers) < log.num_conformers
+        ):
+            raise ValueError(
+                f"incomplete ensemble: expected {log.num_conformers} "
+                f"conformers, read {len(conformers)}"
+            )
+        composition = source_molecule.element_counts
+        for molecule in conformers:
+            if molecule.element_counts != composition:
+                raise ValueError(
+                    "atom composition differs from the sampled species"
+                )
+            if not np.isfinite(molecule.positions).all():
+                raise ValueError("non-finite coordinates")
+    except (OSError, ValueError, IndexError, TypeError) as exc:
+        raise JobFailedError(
+            f"CREST job {crest_job.label} could not read {path}: {exc}"
+        ) from exc
+
+    if len(conformers) < count:
         logger.warning(
-            f"Failed to extract CREST conformers from {crest_job.label}: "
-            f"{exc}. Using the input geometry."
+            "CREST job %s produced %d conformer(s); requested %d. "
+            "Using the available set.",
+            crest_job.label,
+            len(conformers),
+            count,
         )
-        return [_copy_pka_molecule_charge(fallback_molecule)]
+    selected = conformers[:count]
+    for molecule in selected:
+        molecule.charge = source_molecule.charge
+        molecule.multiplicity = source_molecule.multiplicity
+    return selected
 
 
 def _default_pka_crest_settings():
@@ -122,55 +156,3 @@ def _pka_crest_job_settings(molecule, settings, parent_runner):
     if parent_runner is not None and parent_runner.num_cores is not None:
         crest_settings.nprocs = parent_runner.num_cores
     return crest_settings
-
-
-def _select_pka_crest_conformers(crest_job, num_conformers, fallback_molecule):
-    from chemsmart.io.crest.output import CRESTOutput
-
-    output = CRESTOutput(folder=crest_job.folder)
-    if not output.normal_termination:
-        logger.warning(
-            f"CREST job {crest_job.label} did not terminate normally. "
-            "Using available geometries or the input structure."
-        )
-
-    if num_conformers == 1:
-        selected = output.best_conformer
-        if selected is None:
-            logger.warning(
-                f"CREST job {crest_job.label} produced no usable geometry. "
-                "Using the input structure."
-            )
-            return [_copy_pka_molecule_charge(fallback_molecule)]
-        return [_copy_pka_molecule_charge(selected, fallback_molecule)]
-
-    conformers = list(output.conformers)
-    if not conformers and output.best_conformer is not None:
-        conformers = [output.best_conformer]
-
-    if not conformers:
-        logger.warning(
-            f"CREST job {crest_job.label} produced no conformers. "
-            "Using the input structure."
-        )
-        return [_copy_pka_molecule_charge(fallback_molecule)]
-
-    if len(conformers) < num_conformers:
-        logger.warning(
-            f"CREST job {crest_job.label} produced {len(conformers)} "
-            f"conformer(s); requested {num_conformers}. Using the available "
-            "set."
-        )
-
-    return [
-        _copy_pka_molecule_charge(molecule, fallback_molecule)
-        for molecule in conformers[:num_conformers]
-    ]
-
-
-def _copy_pka_molecule_charge(molecule, charge_source=None):
-    copied = molecule.copy()
-    source = charge_source if charge_source is not None else molecule
-    copied.charge = source.charge
-    copied.multiplicity = source.multiplicity
-    return copied

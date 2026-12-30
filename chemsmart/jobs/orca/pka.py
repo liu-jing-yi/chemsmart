@@ -34,10 +34,10 @@ class ORCApKaJob(PKaJob, ORCAJob):
     5. Run SP on optimized A- in solution
     6. (Optional) Same for reference acid Href and Ref-
 
-    When sampling is enabled, each sampled species yields N gas-phase
-    opt+freq jobs and N solvent single-point jobs, one pair per conformer.
-    Parent completion requires DFT opt+SP only. Solvent jobs are rebuilt
-    from the optimized geometries when the SP phase runs.
+    When sampling is enabled, each species requires a normally terminated
+    CREST search with usable geometries. Each of up to N conformers receives
+    a gas-phase optimization with frequencies and a solvent single-point
+    calculation on the optimized geometry.
 
     Attributes:
         TYPE (str): Job type identifier ('orcapka').

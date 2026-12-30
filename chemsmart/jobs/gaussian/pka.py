@@ -31,10 +31,10 @@ class GaussianpKaJob(PKaJob, GaussianJob):
     5. Run SP on optimized A- in solution - get E(A-)_aq
     6. Calculate solvation free energies and pKa
 
-    When sampling is enabled, each sampled species yields N gas-phase
-    opt+freq jobs and N solvent single-point jobs, one pair per conformer.
-    Parent completion requires DFT opt+SP only. Solvent jobs are rebuilt
-    from the optimized geometries when the SP phase runs.
+    When sampling is enabled, each species requires a normally terminated
+    CREST search with usable geometries. Each of up to N conformers receives
+    a gas-phase optimization with frequencies and a solvent single-point
+    calculation on the optimized geometry.
 
     Attributes:
         TYPE (str): Job type identifier ('g16pka').

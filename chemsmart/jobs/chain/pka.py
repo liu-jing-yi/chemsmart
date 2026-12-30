@@ -447,7 +447,7 @@ class PKaJob:
         logger.info("Reference job %s finished.", job.label)
         return True
 
-    def _run_shared_reference_jobs(self, jobs, phase_label, *, required=True):
+    def _run_shared_reference_jobs(self, jobs, phase_label):
         """Run reference jobs that no other batch member is running.
 
         The process that creates the lock runs the job and removes the lock
@@ -487,7 +487,7 @@ class PKaJob:
                     parent_runner=parent_runner,
                     jobs=[job],
                     stop_on_incomplete=True,
-                    raise_on_failure=required,
+                    raise_on_failure=True,
                     logger_obj=logger,
                     phase_label=phase_label,
                 )
@@ -546,7 +546,8 @@ class PKaJob:
         run_phase_jobs(
             parent_runner=None,
             jobs=self.crest_jobs,
-            stop_on_incomplete=False,
+            stop_on_incomplete=True,
+            raise_on_failure=True,
             logger_obj=logger,
             phase_label="CREST sampling",
         )
@@ -558,45 +559,26 @@ class PKaJob:
         self._run_shared_reference_jobs(
             self.ref_crest_jobs,
             "reference CREST sampling",
-            required=False,
-        )
-
-    def _select_species_conformers(self, crest_job, fallback_molecule):
-        return select_crest_conformers(
-            crest_job, self.settings.num_conformers, fallback_molecule
         )
 
     def _selected_crest_conformers(self):
-        """Return selected conformers, or None if any CREST job has not finished.
+        """Require a valid search for each target and reference species."""
 
-        The tuple is ``(HA, A-, HRef, Ref-)``. Reference entries are ``None``
-        when no reference acid is configured.
-        """
-        prot_mol, conj_mol = self.settings.conjugate_pair_molecules(
-            self.molecule
-        )
-        ha_confs = self._select_species_conformers(
-            self.protonated_crest_job, prot_mol
-        )
-        a_confs = self._select_species_conformers(
-            self.conjugate_base_crest_job, conj_mol
-        )
-        if ha_confs is None or a_confs is None:
-            return None
+        def select(job):
+            return select_crest_conformers(
+                job, self.settings.num_conformers, job.molecule
+            )
+
+        ha = select(self.protonated_crest_job)
+        a = select(self.conjugate_base_crest_job)
         if not self.has_reference_jobs:
-            return ha_confs, a_confs, None, None
-        if not self._ref_crest_jobs_are_complete():
-            return None
-        href_mol, ref_mol = self._reference_pair_molecules()
-        href_confs = self._select_species_conformers(
-            self.ref_acid_crest_job, href_mol
+            return ha, a, None, None
+        return (
+            ha,
+            a,
+            select(self.ref_acid_crest_job),
+            select(self.ref_conjugate_base_crest_job),
         )
-        ref_confs = self._select_species_conformers(
-            self.ref_conjugate_base_crest_job, ref_mol
-        )
-        if href_confs is None or ref_confs is None:
-            return None
-        return ha_confs, a_confs, href_confs, ref_confs
 
     def _require_complete_phase(self, jobs, phase_label):
         """A finished pKa task must have usable output for every required job."""
@@ -612,11 +594,13 @@ class PKaJob:
         """Run the cycle or fail the task before starting dependent phases."""
         if self.settings.sampling:
             self._run_crest_jobs()
+            self._require_complete_phase(self.crest_jobs, "CREST sampling")
             if self.has_reference_jobs:
                 self._run_ref_crest_jobs()
+                self._require_complete_phase(
+                    self.ref_crest_jobs, "reference CREST sampling"
+                )
             selected = self._selected_crest_conformers()
-            if selected is None:
-                raise JobFailedError(f"{self.label}: CREST jobs incomplete.")
             self._prepare_target_opt_jobs(selected[0], selected[1])
             if self.has_reference_jobs:
                 self._prepare_ref_opt_jobs(selected[2], selected[3])
@@ -640,10 +624,7 @@ class PKaJob:
             )
 
     def is_complete(self):
-        """Return True when target and reference opt and SP jobs have finished.
-
-        CREST sampling is not required for parent completion.
-        """
+        """Only reuse completed DFT jobs if requested sampling also succeeded."""
         if not self._opt_jobs_are_complete():
             return False
         if not self._sp_jobs_are_complete():
@@ -653,6 +634,22 @@ class PKaJob:
                 return False
             if not self._ref_sp_jobs_are_complete():
                 return False
+        if self.settings.sampling:
+            try:
+                selected = self._selected_crest_conformers()
+            except JobFailedError:
+                return False
+            groups = (
+                self.protonated_opt_jobs,
+                self.conjugate_base_opt_jobs,
+                self.ref_acid_opt_jobs,
+                self.ref_conjugate_base_opt_jobs,
+            )
+            return all(
+                len(confs) == len(jobs)
+                for confs, jobs in zip(selected, groups)
+                if confs is not None
+            )
         return True
 
     def _opt_jobs_are_complete(self):
@@ -660,14 +657,6 @@ class PKaJob:
         if not self.opt_jobs:
             return False
         return all(job.is_complete() for job in self.opt_jobs)
-
-    def _ref_crest_jobs_are_complete(self):
-        """Return True when reference CREST finished or is not configured."""
-        if not self.has_reference_jobs:
-            return True
-        if not self.ref_crest_jobs:
-            return False
-        return all(job.is_complete() for job in self.ref_crest_jobs)
 
     def _ref_opt_jobs_are_complete(self):
         """Return True when reference opt jobs finished or are not configured."""
