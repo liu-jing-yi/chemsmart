@@ -586,22 +586,33 @@ class TestFakeCRESTJobRunner:
             encoding="utf-8"
         )
 
-    def test_update_os_environ_sets_thread_counts_from_num_cores(
-        self, monkeypatch, pbs_server
+
+class TestCRESTEnvironment:
+    @pytest.mark.parametrize("cores", [1, 8])
+    def test_crest_uses_allocated_threads_with_serial_blas(
+        self, monkeypatch, pbs_server, cores
     ):
         monkeypatch.setenv("OMP_NUM_THREADS", "1")
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", "16")
+        monkeypatch.setenv("MKL_NUM_THREADS", "16")
         runner = CRESTJobRunner(
-            server=pbs_server, scratch=False, num_cores=4, fake=True
+            server=pbs_server, scratch=False, num_cores=cores
+        )
+        executable = SimpleNamespace(
+            env={"MKL_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4"}
         )
         monkeypatch.setattr(
-            CRESTJobRunner,
-            "executable",
-            property(lambda self: SimpleNamespace(env=None)),
+            CRESTJobRunner, "executable", property(lambda self: executable)
         )
+
         env = runner._update_os_environ(job=None)
-        assert env["OMP_NUM_THREADS"] == "4"
-        assert env["MKL_NUM_THREADS"] == "4"
-        assert env["OPENBLAS_NUM_THREADS"] == "4"
+
+        assert env["OMP_NUM_THREADS"] == str(cores)
+        assert env["OPENBLAS_NUM_THREADS"] == "1"
+        assert env["MKL_NUM_THREADS"] == "1"
+        assert os.environ["OMP_NUM_THREADS"] == "1"
+        assert os.environ["OPENBLAS_NUM_THREADS"] == "16"
+        assert os.environ["MKL_NUM_THREADS"] == "16"
 
 
 class TestFakeCREST:

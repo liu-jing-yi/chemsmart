@@ -6,7 +6,7 @@ from functools import lru_cache
 from glob import glob
 from shutil import copy
 
-from chemsmart.jobs import BLAS_THREAD_ENV_VARS
+from chemsmart.jobs import OPENMP_THREAD_ENV_VARS
 from chemsmart.jobs.runner import JobRunner
 from chemsmart.settings.executable import CRESTExecutable
 
@@ -20,7 +20,7 @@ class CRESTJobRunner(JobRunner):
     PROGRAM = "crest"
     FAKE = False
     SCRATCH = False
-    THREAD_ENV_VARS = BLAS_THREAD_ENV_VARS
+    THREAD_ENV_VARS = OPENMP_THREAD_ENV_VARS
 
     def __init__(
         self, server, scratch=None, fake=False, scratch_dir=None, **kwargs
@@ -180,6 +180,13 @@ class CRESTJobRunner(JobRunner):
         if gfn_version is None:
             return []
         return [f"--{gfn_version}"]
+
+    def _update_os_environ(self, job):
+        """Keep BLAS serial inside CREST's parallel OpenMP regions."""
+        env = super()._update_os_environ(job)
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
+        return env
 
     def _create_process(self, job, command, env):
         logger.info(
