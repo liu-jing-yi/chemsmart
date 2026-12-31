@@ -234,9 +234,10 @@ def click_pka_shared_options(f):
         show_default=True,
         help=(
             "Maximum number of lowest-energy CREST conformers per sampled "
-            "species. Distinct from -n/--num-cores. Each conformer gets "
+            "species, in addition to the original geometry (_c0). "
+            "Distinct from -n/--num-cores. Each conformer gets "
             "one gas-phase opt+freq job and one matching solvent "
-            "single-point. N = 1 keeps legacy filenames without _c1. "
+            "single-point. CREST frames start at _c1. "
             "Values greater than 1 require --sampling."
         ),
     )
@@ -2227,7 +2228,8 @@ def analyze(
     If <basename>_pka_HA_opt_c*.<ext> ensemble files exist, those (and
     matching A/SP _c* files) are used instead of the single-file suffixes.
     Gas-phase and solvent outputs for each species must form a matching
-    pair. N = 1 keeps the legacy names above, without a _c1 suffix.
+    pair. Sampled jobs include the original geometry (_c0) and CREST
+    geometries (_c1 onward). Unsampled jobs use unnumbered files.
     Override any auto-discovered path with the corresponding flag.
 
     \b
@@ -2312,6 +2314,10 @@ def analyze(
             if "ha" in discovered:
                 ha = discovered["ha"]
                 logger.info(f"Auto-discovered HA ensemble: {ha}")
+
+            if "href" in discovered:
+                href = discovered["href"]
+                logger.info(f"Auto-discovered HRef ensemble: {href}")
 
     validate_analyze_files(
         ha, a, href, ref, ha_solv, a_solv, href_solv, ref_solv, reference_pka

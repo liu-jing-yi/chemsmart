@@ -160,7 +160,7 @@ class PKaJob:
         if self.settings.sampling:
             self._attach_crest_job("HA", prot_mol)
             self._attach_crest_job("A", conj_mol)
-            n = self.settings.num_conformers
+            n = 1 + self.settings.num_conformers
             ha_molecules = [prot_mol] * n
             a_molecules = [conj_mol] * n
         else:
@@ -177,7 +177,7 @@ class PKaJob:
         if self.settings.sampling:
             self._attach_crest_job("HRef", href_mol)
             self._attach_crest_job("Ref", ref_mol)
-            n = self.settings.num_conformers
+            n = 1 + self.settings.num_conformers
             href_molecules = [href_mol] * n
             ref_molecules = [ref_mol] * n
         else:
@@ -251,7 +251,7 @@ class PKaJob:
             else None
         )
         jobs = []
-        for index, molecule in enumerate(molecules, start=1):
+        for index, molecule in enumerate(molecules):
             jobs.append(
                 self._make_child_job(
                     self.opt_job_class,
@@ -310,7 +310,7 @@ class PKaJob:
             else None
         )
         jobs = []
-        for index, opt_job in enumerate(opt_jobs, start=1):
+        for index, opt_job in enumerate(opt_jobs):
             molecule = self._optimized_molecule_from_job(
                 opt_job, opt_job.molecule, legacy_label=opt_legacy_label
             )
@@ -562,12 +562,15 @@ class PKaJob:
         )
 
     def _selected_crest_conformers(self):
-        """Require a valid search for each target and reference species."""
+        """Return each original species (c0) followed by validated CREST frames."""
 
         def select(job):
-            return select_crest_conformers(
+            sampled = select_crest_conformers(
                 job, self.settings.num_conformers, job.molecule
             )
+            # Even an identical starting geometry must pass through DFT.
+            # Deduplication uses the optimized minima and solution energies.
+            return [job.molecule.copy(), *sampled]
 
         ha = select(self.protonated_crest_job)
         a = select(self.conjugate_base_crest_job)

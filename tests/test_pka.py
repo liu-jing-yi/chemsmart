@@ -175,6 +175,7 @@ def _assert_ensemble_solvent_help(text):
     _assert_no_ensemble_solvent_contradiction(normalized)
     assert "matching solvent single-point" in normalized
     assert "num-cores" in normalized
+    assert "_c0" in normalized
     assert "_c1" in normalized
 
 
@@ -562,7 +563,7 @@ class TestSharedReferenceJobs:
 
         for job in (first, second):
             selected = job._selected_crest_conformers()
-            assert [len(group) for group in selected] == [1, 1, 1, 1]
+            assert [len(group) for group in selected] == [2, 2, 2, 2]
         _write_crest_main_out(
             first.ref_acid_crest_job.outputfile, normal=False
         )
@@ -1141,7 +1142,7 @@ class TestPkaCrestSampling:
         assert job.conjugate_base_sp_job.label == f"1a_pka_A_sp_{model}_water"
 
     @pytest.mark.parametrize("backend", ["gaussian", "orca"])
-    def test_sampling_n1_creates_crest_children_and_keeps_dft_labels(
+    def test_sampling_n1_includes_original_and_crest_pairs(
         self,
         backend,
         temporary_working_dir,
@@ -1162,13 +1163,16 @@ class TestPkaCrestSampling:
         assert len(job.crest_jobs) == 2
         assert job.protonated_crest_job.label == "1a_pka_HA_crest"
         assert job.conjugate_base_crest_job.label == "1a_pka_A_crest"
-        assert job.protonated_job.label == "1a_pka_HA_opt"
-        assert job.conjugate_base_job.label == "1a_pka_A_opt"
-        if job.sp_jobs is None:
-            job._create_sp_jobs()
-        model = "SMD" if backend == "gaussian" else "CPCM"
-        assert job.protonated_sp_job.label == f"1a_pka_HA_sp_{model}_water"
-        assert job.conjugate_base_sp_job.label == f"1a_pka_A_sp_{model}_water"
+        assert [child.label for child in job.opt_jobs] == [
+            f"1a_pka_{species}_opt_c{i}"
+            for species in ("HA", "A")
+            for i in (0, 1)
+        ]
+        assert [child.label for child in job.sp_jobs] == [
+            f"1a_pka_{species}_sp_c{i}"
+            for species in ("HA", "A")
+            for i in (0, 1)
+        ]
 
     def test_sampling_n1_uses_extracted_crest_geometry(
         self,
@@ -1202,16 +1206,19 @@ class TestPkaCrestSampling:
         selected = job._selected_crest_conformers()
         assert selected is not None
         ha_confs, a_confs, *_ = selected
-        assert ha_confs[0].positions == pytest.approx(shifted.positions)
-        assert not np.allclose(ha_confs[0].positions, original)
+        assert len(ha_confs) == len(a_confs) == 2
+        assert ha_confs[0].positions == pytest.approx(original)
+        assert ha_confs[1].positions == pytest.approx(shifted.positions)
+        assert not np.allclose(ha_confs[1].positions, original)
         job._prepare_target_opt_jobs(ha_confs, a_confs)
-        assert job.protonated_job.molecule.positions == pytest.approx(
+        assert job.protonated_job.molecule.positions == pytest.approx(original)
+        assert job.protonated_opt_jobs[1].molecule.positions == pytest.approx(
             shifted.positions
         )
-        assert job.protonated_job.label == "1a_pka_HA_opt"
+        assert job.protonated_job.label == "1a_pka_HA_opt_c0"
 
     @pytest.mark.parametrize("backend", ["gaussian", "orca"])
-    def test_sampling_n3_labels_opt_c1_to_c3(
+    def test_sampling_n3_labels_opt_c0_to_c3(
         self,
         backend,
         temporary_working_dir,
@@ -1235,24 +1242,28 @@ class TestPkaCrestSampling:
             label="1a_pka",
         )
         assert [child.label for child in job.protonated_opt_jobs] == [
+            "1a_pka_HA_opt_c0",
             "1a_pka_HA_opt_c1",
             "1a_pka_HA_opt_c2",
             "1a_pka_HA_opt_c3",
         ]
         assert [child.label for child in job.conjugate_base_opt_jobs] == [
+            "1a_pka_A_opt_c0",
             "1a_pka_A_opt_c1",
             "1a_pka_A_opt_c2",
             "1a_pka_A_opt_c3",
         ]
-        assert job.protonated_job.label == "1a_pka_HA_opt_c1"
+        assert job.protonated_job.label == "1a_pka_HA_opt_c0"
         if job.sp_jobs is None:
             job._create_sp_jobs()
         assert [child.label for child in job.protonated_sp_jobs] == [
+            "1a_pka_HA_sp_c0",
             "1a_pka_HA_sp_c1",
             "1a_pka_HA_sp_c2",
             "1a_pka_HA_sp_c3",
         ]
         assert [child.label for child in job.conjugate_base_sp_jobs] == [
+            "1a_pka_A_sp_c0",
             "1a_pka_A_sp_c1",
             "1a_pka_A_sp_c2",
             "1a_pka_A_sp_c3",
@@ -1429,7 +1440,7 @@ class TestPkaEnsembleJobOutputs:
         assert thermo["HA"]["name"] == "HA"
 
     @pytest.mark.parametrize("backend", ["gaussian", "orca"])
-    def test_three_conformer_job_passes_three_gas_and_sp_paths(
+    def test_three_crest_frames_and_original_pass_four_gas_and_sp_paths(
         self,
         backend,
         temporary_working_dir,
@@ -1460,11 +1471,13 @@ class TestPkaEnsembleJobOutputs:
             gas_names = [Path(path).name for path in files[species]["gas"]]
             solv_names = [Path(path).name for path in files[species]["solv"]]
             assert gas_names == [
+                f"acid_pka_{gas_tag}_c0.{_output_ext(backend)}",
                 f"acid_pka_{gas_tag}_c1.{_output_ext(backend)}",
                 f"acid_pka_{gas_tag}_c2.{_output_ext(backend)}",
                 f"acid_pka_{gas_tag}_c3.{_output_ext(backend)}",
             ]
             assert solv_names == [
+                f"acid_pka_{solv_tag}_c0.{_output_ext(backend)}",
                 f"acid_pka_{solv_tag}_c1.{_output_ext(backend)}",
                 f"acid_pka_{solv_tag}_c2.{_output_ext(backend)}",
                 f"acid_pka_{solv_tag}_c3.{_output_ext(backend)}",
@@ -1478,8 +1491,10 @@ class TestPkaEnsembleJobOutputs:
         single_molecule_xyz_file,
         gaussian_jobrunner_no_scratch,
         orca_jobrunner_no_scratch,
+        monkeypatch,
     ):
         from chemsmart.io.molecules.structure import Molecule
+        from chemsmart.utils.datasets import PKaOutputTable
 
         jobrunner = {
             "gaussian": gaussian_jobrunner_no_scratch,
@@ -1502,8 +1517,8 @@ class TestPkaEnsembleJobOutputs:
         files = job._pka_output_files()
         assert list(files) == ["HA", "A-", "HRef", "Ref-"]
         for species in files:
-            assert len(files[species]["gas"]) == 3
-            assert len(files[species]["solv"]) == 3
+            assert len(files[species]["gas"]) == 4
+            assert len(files[species]["solv"]) == 4
             gas_indexes = [
                 Path(path).stem.rsplit("_c", 1)[1]
                 for path in files[species]["gas"]
@@ -1512,8 +1527,164 @@ class TestPkaEnsembleJobOutputs:
                 Path(path).stem.rsplit("_c", 1)[1]
                 for path in files[species]["solv"]
             ]
-            assert gas_indexes == ["1", "2", "3"]
-            assert solv_indexes == ["1", "2", "3"]
+            assert gas_indexes == ["0", "1", "2", "3"]
+            assert solv_indexes == ["0", "1", "2", "3"]
+
+        for group in files.values():
+            for path in group["gas"] + group["solv"]:
+                _touch_output(path, backend)
+
+        # Use real backend filenames, including ORCA's ref_c0 and ref_cb_c0.
+        # A broad ref_c* glob must not mix these two species.
+        captured = {}
+        monkeypatch.setattr(
+            "chemsmart.cli.pka.print_pka_summary",
+            lambda **kwargs: captured.update(kwargs),
+        )
+        result = CliRunner().invoke(
+            run,
+            [
+                "pka",
+                "analyze",
+                "-ha",
+                files["HA"]["gas"][0],
+                "-hr",
+                files["HRef"]["gas"][0],
+                "-rp",
+                "4.5",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        table_path = temporary_working_dir / "outputs.csv"
+        table_path.write_text(
+            "basename,href_gas,ref_gas,href_sp,ref_sp,pka_ref\n"
+            f"acid,{files['HRef']['gas'][0]},{files['Ref-']['gas'][0]},"
+            f"{files['HRef']['solv'][0]},{files['Ref-']['solv'][0]},4.5\n"
+        )
+        table = PKaOutputTable.from_file(str(table_path))
+        table.prepare(scheme="proton exchange")
+        for species, field in (
+            ("HA", "ha"),
+            ("A-", "a"),
+            ("HRef", "href"),
+            ("Ref-", "ref"),
+        ):
+            for phase, column in (("gas", "gas"), ("solv", "sp")):
+                expected = [
+                    Path(path).resolve() for path in files[species][phase]
+                ]
+                cli_paths = captured[f"{field}_{phase}_file"]
+                batch_paths = table.entries[0][f"{field}_{column}"]
+                assert [Path(path).resolve() for path in cli_paths] == expected
+                assert [
+                    Path(path).resolve() for path in batch_paths
+                ] == expected
+
+    @pytest.mark.parametrize("backend", ["gaussian", "orca"])
+    def test_short_search_keeps_each_original_and_its_own_optimized_sp(
+        self,
+        backend,
+        temporary_working_dir,
+        water_molecule,
+        gaussian_jobrunner_no_scratch,
+        orca_jobrunner_no_scratch,
+        monkeypatch,
+    ):
+        import numpy as np
+
+        runner = {
+            "gaussian": gaussian_jobrunner_no_scratch,
+            "orca": orca_jobrunner_no_scratch,
+        }[backend]
+        job = _direct_pka_job(
+            backend, water_molecule, runner, sampling=True, num_conformers=3
+        )
+        # CREST returns fewer than requested, with different counts per species.
+        for search, count in zip(job.crest_jobs, (1, 2)):
+            _write_crest_main_out(search.outputfile)
+            _write_translated_conformers(
+                search.conformers_file, search.molecule, count
+            )
+            search.is_complete = lambda: True
+        monkeypatch.setattr(job, "_run_crest_jobs", lambda: None)
+        optimized = {}
+        phases = []
+
+        def run_phase(*, jobs, **kwargs):
+            phases.append([child.label for child in jobs])
+            for child in jobs:
+                child.is_complete = lambda: True
+                if "_opt_" in child.label:
+                    final = child.molecule.copy()
+                    final.positions = final.positions + [
+                        0.0,
+                        len(optimized) + 1.0,
+                        0.0,
+                    ]
+                    optimized[child.label] = final
+                    child._output = lambda mol=final: SimpleNamespace(
+                        normal_termination=True, molecule=mol
+                    )
+
+        monkeypatch.setattr(
+            "chemsmart.jobs.chain.pka.run_phase_jobs", run_phase
+        )
+        if backend == "orca":
+            monkeypatch.setattr(
+                job, "_subjob_output", lambda child, **kw: child._output()
+            )
+        job._run()
+        assert phases == [
+            [
+                f"mol_pka_{species}_{stage}_c{i}"
+                for species, count in (("HA", 2), ("A", 3))
+                for i in range(count)
+            ]
+            for stage in ("opt", "sp")
+        ]
+        for search, opts in zip(
+            job.crest_jobs,
+            (job.protonated_opt_jobs, job.conjugate_base_opt_jobs),
+        ):
+            np.testing.assert_allclose(
+                opts[0].molecule.positions, search.molecule.positions
+            )
+            assert opts[0].molecule is not search.molecule
+            assert all(
+                (opt.molecule.charge, opt.molecule.multiplicity)
+                == (search.molecule.charge, search.molecule.multiplicity)
+                for opt in opts
+            )
+        for sp in job.sp_jobs:
+            final = optimized[sp.label.replace("_sp_", "_opt_")]
+            np.testing.assert_allclose(sp.molecule.positions, final.positions)
+        assert job.is_complete()
+        job.protonated_sp_jobs[0].is_complete = lambda: False
+        assert not job.is_complete()
+
+    def test_reference_series_excludes_similarly_named_files(self, tmp_path):
+        from chemsmart.utils.datasets import glob_pka_ensemble_files
+
+        base = tmp_path / "ref [1]"
+        for suffix in ("_c0", "_c1", "_c10", "_c2", "_cb_c0", "_crest_c1"):
+            Path(f"{base}{suffix}.out").touch()
+        assert glob_pka_ensemble_files(str(base), "_c*", "", (".out",)) == [
+            f"{base}_c{i}.out" for i in (0, 1, 2, 10)
+        ]
+
+    def test_mismatched_original_and_crest_indices_are_rejected(self):
+        from chemsmart.analysis.pka import _species_solution_free_energy
+
+        with pytest.raises(
+            ValueError, match="HA conformer indices must match"
+        ):
+            _species_solution_free_energy(
+                ["ha_opt_c0.log", "ha_opt_c1.log"],
+                ["ha_sp_c1.log", "ha_sp_c2.log"],
+                {},
+                298.15,
+                "HA",
+            )
 
     def test_gaussian_sp_phase_rebuilds_after_early_output_collection(
         self,
@@ -1610,15 +1781,15 @@ class TestPkaEnsembleJobOutputs:
             scheme="direct",
         )
 
-        assert job_result["num_conformers_HA"] == 3
-        assert job_result["num_conformers_A"] == 3
+        assert job_result["num_conformers_HA"] == 4
+        assert job_result["num_conformers_A"] == 4
         assert job_result["pKa"] == pytest.approx(analyzed["pKa"])
         assert batch_results[0]["pKa"] == pytest.approx(job_result["pKa"])
         assert job_result["pKa"] != pytest.approx(first_only["pKa"])
 
         thermo = job.compute_thermochemistry()
-        assert len(thermo["HA"]) == 3
-        assert len(thermo["A"]) == 3
+        assert len(thermo["HA"]) == 4
+        assert len(thermo["A"]) == 4
 
         runner = CliRunner()
         cli_result = runner.invoke(
@@ -4611,7 +4782,8 @@ class TestPKa:
     def test_pka_docs_describe_matching_conformer_solvent_jobs(self):
         root = Path(__file__).resolve().parents[1]
         required = (
-            "N solvent single-point calculations",
+            "N + 1 solvent single-point calculations",
+            "_c0",
             "matching",
             "_c1",
             "--num-cores",

@@ -50,15 +50,16 @@ This runs gas-phase opt+freq and CPCM/water solvent single-points for HA, A⁻, 
 
 Sampling is off by default. Pass ``--sampling`` on the ``pka`` group. ``-N`` / ``--num-conformers`` (default ``1``) must
 appear **after** ``pka``; it is distinct from ``chemsmart run/sub -n/--num-cores``. ``N = 1`` uses ``crest_best.xyz``
-and keeps legacy DFT filenames without ``_c1``. ``N > 1`` takes up to N frames from ``crest_conformers.xyz``. Each
-selected conformer then receives one gas-phase opt+freq job and one matching solvent single-point:
+and ``N > 1`` takes up to N frames from ``crest_conformers.xyz``. The original geometry of each species is an additional
+starting structure. Each receives one gas-phase opt+freq job and one matching solvent single-point:
 
 .. code:: text
 
-   CREST conformers
-       -> N gas-phase optimization/frequency calculations
-       -> N solvent single-point calculations
-       -> N conformer solution free energies
+   Original geometry (_c0) and up to N CREST geometries (_c1 through _cN)
+       -> up to N + 1 gas-phase optimization/frequency calculations
+       -> up to N + 1 solvent single-point calculations
+       -> one solution free energy per optimized structure
+       -> one representative per distinct optimized minimum
        -> one ensemble effective free energy
 
 Each requested CREST search must terminate normally and yield usable coordinates before DFT starts. If fewer than N
@@ -128,9 +129,9 @@ is ``acid1_pka`` and typical outputs are:
    acid1_pka_HA_sp_smd_water.out
    acid1_pka_A_sp_smd_water.out
 
-With ``--sampling -N 1``, DFT names are unchanged (no ``_c1`` suffix) and CREST jobs are ``acid1_pka_HA_crest`` /
-``acid1_pka_A_crest``. With ``-N`` greater than 1, each conformer gets a matching pair, for example
-``acid1_pka_HA_opt_c1.out`` and ``acid1_pka_HA_sp_c1.out``, then ``_c2``, and so on. The same pattern is used for A⁻.
+With ``--sampling -N 1``, the original HA geometry gives ``acid1_pka_HA_opt_c0.out`` and ``acid1_pka_HA_sp_c0.out``. The
+best CREST geometry gives ``acid1_pka_HA_opt_c1.out`` and ``acid1_pka_HA_sp_c1.out``. The same numbering applies to A⁻,
+HRef, and Ref⁻. Only distinct optimized minima contribute to the Boltzmann sum.
 
 These names align with the ``batch-analyze`` autodiscovery convention ``<basename>_pka_*`` when ``basename`` is
 ``acid1``.
@@ -144,8 +145,8 @@ For proton exchange, the reference outputs are named from the reference file, e.
    ref_acid_sp_smd_water.out      # HRef solvent SP (SMD water)
    ref_acid_cb_sp_smd_water.out   # Ref- solvent SP (SMD water)
 
-For multiple reference conformers the first pairs are ``ref_acid_c1.out`` and ``ref_acid_sp_c1.out`` for HRef, and
-``ref_acid_cb_c1.out`` and ``ref_acid_cb_sp_c1.out`` for Ref⁻.
+For sampled references the original pairs are ``ref_acid_c0.out`` and ``ref_acid_sp_c0.out`` for HRef, and
+``ref_acid_cb_c0.out`` and ``ref_acid_cb_sp_c0.out`` for Ref⁻. CREST frames start at ``_c1``.
 
 With several structures selected by ``-i``, the structure index comes before ``_pka``: ``acid1_idx2_pka_HA_opt.out``.
 ``pka analyze`` takes the basename ``acid1_idx2_pka`` and looks for ``acid1_idx2_pka_A_opt.out`` and the other species
@@ -272,7 +273,7 @@ of **SMD**).
 
       -  Number of lowest-energy CREST conformers per sampled species (default ``1``). Must appear after ``pka``.
          Distinct from ``-n`` / ``--num-cores``. Each conformer receives a gas-phase opt+freq job and a matching solvent
-         single-point. ``N = 1`` keeps legacy filenames without ``_c1``. Values greater than 1 require ``--sampling``.
+         single-point. The original geometry is additional to N. Values greater than 1 require ``--sampling``.
 
    -  -
       -  ``--preview``

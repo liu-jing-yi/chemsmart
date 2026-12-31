@@ -53,9 +53,9 @@ CHEMSMART provides pKa workflows in two separate stages:
    runs.
 
 -  Optional CREST conformational sampling is off by default (``--sampling``). Pass ``-N`` / ``--num-conformers`` on the
-   ``pka`` group to set the maximum number of conformers per species. Each receives a gas-phase optimization with
-   frequencies and a matching solvent single point. Use ``-n`` / ``--num-cores`` on ``run`` or ``sub`` to set the CPU
-   core count. See :ref:`pka-crest-sampling`.
+   ``pka`` group to set the maximum number of CREST frames per species, in addition to the original geometry. Each
+   receives a gas-phase optimization with frequencies and a matching solvent single point. Use ``-n`` / ``--num-cores``
+   on ``run`` or ``sub`` to set the CPU core count. See :ref:`pka-crest-sampling`.
 
 **Output analysis**
 
@@ -223,8 +223,11 @@ colour (CDXML) or a unique SMARTS match (see :ref:`pka-site-resolution`).
  Optional CREST Conformational Sampling
 ****************************************
 
-CREST sampling is **opt-in**. Without ``--sampling``, or with ``-N 1``, each species gets one gas-phase opt+freq and one
-solvent single-point. Those jobs keep legacy filenames and do not add ``_c1``.
+Without ``--sampling``, each species gets one gas-phase opt+freq and one solvent single-point with unnumbered filenames.
+With ``--sampling``, CHEMSMART optimizes the original geometry of each species (``_c0``) alongside up to N CREST
+geometries (``_c1`` onward). For example, ``--sampling -N 3`` gives up to four optimization and solvent pairs per
+species. The original geometry is the structure supplied to CREST after protonation or deprotonation. Each solvent
+calculation uses the final geometry from its own optimization.
 
 **Flags** (on the ``pka`` group, after ``pka``):
 
@@ -249,21 +252,22 @@ For each sampled species (HA, A⁻, and HRef / Ref⁻ when a reference acid is s
 
 .. code:: text
 
-   CREST conformers
-       -> N gas-phase optimization/frequency calculations
-       -> N solvent single-point calculations
-       -> N conformer solution free energies
+   Original geometry (_c0) and up to N CREST geometries (_c1 through _cN)
+       -> up to N + 1 gas-phase optimization/frequency calculations
+       -> up to N + 1 solvent single-point calculations
+       -> one solution free energy per optimized structure
        -> one representative per distinct optimized minimum
        -> one ensemble effective free energy
 
 Each selected conformer receives its own gas-phase opt+freq job and a solvent single-point on that optimized geometry.
-Gas-phase and solvent outputs must form a matching pair: the same count, in conformer order (``c1``, ``c2``, …,
+Gas-phase and solvent outputs must form a matching pair: the same count, in conformer order (``c0``, ``c1``, ``c2``, …,
 ``c10``). A mismatch raises an error that names the species and both counts. CHEMSMART validates every pair before
 checking for duplicate minima.
 
 With ``--sampling``, CREST must terminate normally for both target species and both reference species when a reference
 is specified. Each search must yield at least one usable geometry. If a search fails or its coordinates are missing or
-unreadable, the task exits with a nonzero status before DFT starts. CHEMSMART never substitutes the input geometry.
+unreadable, the task exits with a nonzero status before DFT starts. The original structure cannot replace a failed
+search.
 
 A normal search can yield fewer conformers than requested. CHEMSMART uses the available set and reports the count. Keep
 the CREST logs and coordinates alongside the DFT results so that a restart can verify sampling.
@@ -499,19 +503,19 @@ Each pKa job creates gas-phase opt+freq and solvent single-point sub-jobs. Outpu
    -  -  ``_HA_crest`` / ``_A_crest``
       -  CREST sampling of HA / A⁻ (``--sampling`` only)
    -  -  ``_HA_opt_cN`` / ``_A_opt_cN``
-      -  N-th CREST conformer gas-phase opt+freq when ``-N`` > 1 (1-based)
+      -  N-th CREST conformer gas-phase opt+freq (1-based)
    -  -  ``_HA_sp_cN`` / ``_A_sp_cN``
-      -  N-th CREST conformer solvent single-point when ``-N`` > 1 (1-based)
+      -  N-th CREST conformer solvent single-point (1-based)
    -  -  ``_HRef_opt_cN`` / ``_Ref_opt_cN``
-      -  N-th reference conformer gas-phase opt+freq when ``-N`` > 1
+      -  N-th reference conformer gas-phase opt+freq
    -  -  ``_HRef_sp_cN`` / ``_Ref_sp_cN``
-      -  N-th reference conformer solvent single-point when ``-N`` > 1
+      -  N-th reference conformer solvent single-point
 
 For Gaussian and ORCA, table rows use ``<stem>_pka`` and ChemDraw fragments use ``<stem>_idx<N>_pka``. In the
 ``batch-analyze`` table, enter ``<stem>`` or ``<stem>_idx<N>`` as the ``basename``. With ``--pkb``, HA is BH⁺ and A⁻ is
-B. With ``--sampling -N 1``, DFT names are unchanged. For multiple conformers, each gas-phase optimization and solvent
-single point has a matching conformer index. The reference suffixes above apply to Gaussian. For ORCA, see
-``ref_acid_opt.out`` and the other reference examples in the ORCA pKa documentation.
+B. With ``--sampling``, index 0 denotes the original geometry. Each gas-phase optimization and solvent single point has
+a matching conformer index. The reference suffixes above apply to Gaussian. For ORCA, see ``ref_acid_opt.out`` and the
+other reference examples in the ORCA pKa documentation.
 
 .. _pka-pkb:
 
@@ -729,10 +733,12 @@ suffix, then looks for that same basename with each companion suffix. ``acid1_id
 
 If ``<basename>_pka_HA_opt_c*.<ext>`` (or ``.out``) files exist, auto-discovery uses that sorted ensemble and the
 matching ``_A_opt_c*``, ``_HA_sp_c*``, and ``_A_sp_c*`` files instead of the single-file suffixes. Otherwise the
-single-file suffixes above are used. ``N = 1`` keeps those legacy suffixes and does not add ``_c1``.
+single-file suffixes above are used. Older ensembles starting at ``_c1`` remain readable. CHEMSMART does not infer an
+original structure from unnumbered files in the same directory. For ``batch-analyze``, use the target basename and
+specify each sampled reference path with its ``_c0`` suffix to include all numbered members of that series.
 
 Gas-phase and solvent outputs for each species must form a matching pair: the same number of files, in conformer order
-(``c1``, ``c2``, …, ``c10``). Analysis rejects unequal counts and names the species and both counts.
+(``c0``, ``c1``, ``c2``, …, ``c10``). Analysis rejects unequal counts and names the species and both counts.
 
 **From the HRef gas-phase file (``-hr``)**
 

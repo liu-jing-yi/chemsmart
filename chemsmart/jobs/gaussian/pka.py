@@ -32,9 +32,10 @@ class GaussianpKaJob(PKaJob, GaussianJob):
     6. Calculate solvation free energies and pKa
 
     When sampling is enabled, each species requires a normally terminated
-    CREST search with usable geometries. Each of up to N conformers receives
-    a gas-phase optimization with frequencies and a solvent single-point
-    calculation on the optimized geometry.
+    CREST search with usable geometries. The original structure (c0) and
+    up to N CREST structures (c1 through cN) each receive a gas-phase
+    optimization with frequencies and a solvent single-point calculation
+    on the optimized geometry.
 
     Attributes:
         TYPE (str): Job type identifier ('g16pka').

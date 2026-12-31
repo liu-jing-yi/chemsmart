@@ -365,6 +365,19 @@ def _species_solution_free_energy(
             f"{label} gas-phase and solvent file counts must match "
             f"({len(gas_files)} vs {len(solv_files)})."
         )
+    # Equal file counts can still pair the original with a CREST frame
+    # if different indices are missing from the gas and solvent outputs.
+    for gas, solv in zip(gas_files, solv_files):
+        gas_match = _PKA_CONFORMER_SUFFIX_RE.search(
+            Path(os.fsdecode(gas)).stem
+        )
+        solv_match = _PKA_CONFORMER_SUFFIX_RE.search(
+            Path(os.fsdecode(solv)).stem
+        )
+        if gas_match and solv_match and gas_match[1] != solv_match[1]:
+            raise ValueError(
+                f"{label} conformer indices must match: {gas} and {solv}."
+            )
     e_gas_values = []
     g_corr_values = []
     e_solv_values = []

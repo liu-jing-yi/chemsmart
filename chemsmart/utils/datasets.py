@@ -93,36 +93,50 @@ def _pka_conformer_sort_key(path):
 
 def glob_pka_ensemble_files(basename, suffix, directory, extensions):
     """Return sorted ensemble output paths matching a ``_c*`` suffix glob."""
-    prefix = str(suffix).rstrip("*")
-    if directory is None:
-        directory = ""
+    prefix = _join_pka_output_path(
+        directory, f"{basename}{suffix.rstrip('*')}"
+    )
+    stem_prefix = os.path.basename(prefix)
     matches = []
     seen = set()
     for ext in extensions:
-        pattern = _join_pka_output_path(directory, f"{basename}{prefix}*{ext}")
+        pattern = glob.escape(prefix) + f"*{ext}"
         for path in glob.glob(pattern):
             if not os.path.isfile(path) or path in seen:
                 continue
             stem = os.path.splitext(os.path.basename(path))[0]
-            if not _CONFORMER_INDEX_SUFFIX_RE.search(stem):
+            # ORCA reference names such as ref_cb_c0 also match ref_c*.
+            if not stem[len(stem_prefix) :].isdigit():
                 continue
             seen.add(path)
             matches.append(path)
     return sorted(matches, key=_pka_conformer_sort_key)
 
 
+def _pka_ensemble_from_original(path):
+    """Expand a c0 table entry using only its own directory, stem and extension."""
+    if not isinstance(path, (str, os.PathLike)):
+        return None
+    directory, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    if not stem.endswith("_c0") or not os.path.isfile(path):
+        return None
+    return glob_pka_ensemble_files(stem[:-3], "_c*", directory, (ext,))
+
+
 def pka_subjob_label(base_label, species, stage, index, num_conformers):
     """Return a DFT subjob label for one pKa species and stage.
 
     For ``N == 1`` the label is ``{base_label}_{species}_{stage}`` (for
-    example ``mol_pka_HA_opt``). For ``N > 1`` a 1-based conformer suffix
+    example ``mol_pka_HA_opt``). For ``N > 1`` a numbered conformer suffix
     is appended (for example ``mol_pka_HA_opt_c1``).
 
     Args:
         base_label (str): Parent pKa job label.
         species (str): Species tag (``HA``, ``A``, ``HRef``, or ``Ref``).
         stage (str): Stage tag (``opt`` or ``sp``).
-        index (int): 1-based conformer index; ignored when ``N == 1``.
+        index (int): 0 for the original, 1 onward for CREST frames.
+            Ignored when ``N == 1``.
         num_conformers (int): Number of conformers in the ensemble.
 
     Returns:
@@ -135,7 +149,7 @@ def pka_subjob_label(base_label, species, stage, index, num_conformers):
 
 
 def output_paths_in_conformer_order(jobs):
-    """Return output paths ordered ``c1``, ``c2``, ..., ``c10``.
+    """Return output paths ordered ``c0``, ``c1``, ..., ``c10``.
 
     Jobs without a ``_cN`` suffix keep a zero index, so a single legacy
     output stays a one-element list. Paths are not collapsed to the first
@@ -814,8 +828,9 @@ class PKaOutputTableEntry:
             self.ha_basename = str(self.basename)
 
         # HB basename derived from href_gas file stem when available
-        if self.href_gas is not None:
-            href_name = os.path.basename(str(self.href_gas))
+        href_paths = pka_field_paths(self.href_gas)
+        if href_paths:
+            href_name = os.path.basename(href_paths[0])
             self.hb_basename = os.path.splitext(href_name)[0]
 
         # Conjugated base labels are made explicit
@@ -925,6 +940,13 @@ class PKaOutputTableEntry:
         }
 
         program = self._detect_output_program(suffix_candidates)
+
+        # CSV cells can name the original member of a sampled ensemble.
+        for field in self._OUTPUT_PATH_FIELDS:
+            value = self.get(field)
+            expanded = _pka_ensemble_from_original(value)
+            if expanded is not None:
+                self._set_field(field, expanded)
 
         for field in suffix_candidates:
             if normalize_table_cell(self.get(field)) is not None:
@@ -1665,6 +1687,25 @@ def discover_pka_reference_companion_outputs(href_gas_path, program=None):
     directory = os.path.dirname(href_gas_path) or "."
     if program is None:
         program = get_program_type_from_file(href_gas_path)
+    stem, ext = os.path.splitext(os.path.basename(href_gas_path))
+    match = _CONFORMER_INDEX_SUFFIX_RE.search(stem)
+    if match:
+        # Gaussian tags both reference species. ORCA uses the bare
+        # reference stem for HRef and appends _cb for its conjugate base.
+        base = stem[: match.start()]
+        if base.endswith("_HRef_opt"):
+            base = base.removesuffix("_HRef_opt")
+            suffixes = ("_HRef_opt", "_Ref_opt", "_HRef_sp", "_Ref_sp")
+        else:
+            suffixes = ("", "_cb", "_sp", "_cb_sp")
+        return {
+            key: glob_pka_ensemble_files(
+                base, suffix + "_c*", directory, (ext,)
+            )
+            for key, suffix in zip(
+                ("href", "ref", "href_solv", "ref_solv"), suffixes
+            )
+        }
     basename = pka_output_basename_from_path(href_gas_path, "href_gas")
     return {
         "ref": discover_pka_output_path(
