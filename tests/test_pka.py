@@ -4188,6 +4188,36 @@ class TestPKa:
 
         assert all(j.is_complete() for j in job.opt_jobs)
 
+    def test_orca_pka_sp_uses_final_stationary_point(
+        self, water_output_gas_path, orca_jobrunner_no_scratch, tmp_path
+    ):
+        from chemsmart.io.orca.output import ORCAOutput
+        from chemsmart.jobs.orca.pka import ORCApKaJob
+        from chemsmart.jobs.orca.settings import ORCApKaJobSettings
+
+        output = ORCAOutput(water_output_gas_path)
+        job = ORCApKaJob(
+            molecule=output.all_structures[0],
+            settings=ORCApKaJobSettings(
+                proton_index=2,
+                scheme="direct",
+                functional="B3LYP",
+                basis="def2-SVP",
+            ),
+            label="water_pka",
+            jobrunner=orca_jobrunner_no_scratch,
+        )
+        job.folder = str(tmp_path)
+        (tmp_path / "water_pka_HA_opt.out").write_bytes(
+            Path(water_output_gas_path).read_bytes()
+        )
+        job._create_sp_jobs()
+        assert job.protonated_sp_job.molecule.positions.tolist() == [
+            [0.0, 0.0, 0.087341],
+            [-0.755205, 0.0, -0.509670],
+            [0.755205, 0.0, -0.509670],
+        ]
+
     def test_orca_pka_run_sp_jobs_after_completed_opt(
         self,
         single_molecule_xyz_file,

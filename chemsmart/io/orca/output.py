@@ -2,6 +2,7 @@ import logging
 import math
 import os
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -120,18 +121,23 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
         Returns:
             bool: True if cartesian gradients/forces are present
         """
-        for line in self.contents:
-            if "CARTESIAN GRADIENT" in line:
-                return True
-        return False
+        return bool(self._gradient_indices)
+
+    @cached_property
+    def _gradient_indices(self):
+        return [
+            i
+            for i, line in enumerate(self.contents)
+            if "CARTESIAN GRADIENT" in line
+        ]
 
     @cached_property
     def forces(self):
         """
-        Extract forces for all molecular geometries.
+        Extract the gradients printed by ORCA in file order.
 
         Returns:
-            list: List of force arrays for each geometry optimization step
+            list | None: One array per printed gradient, or None if absent.
         """
         return self._get_forces_for_molecules()
 
@@ -144,22 +150,21 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
         Each force is stored as a np array of shape (num_atoms, 3).
         Intrinsic units as used in ORCA: Hartrees/Bohr."""
         list_of_all_forces = []
-        for i, line in enumerate(self.contents):
-            if "CARTESIAN GRADIENT" in line:
-                forces = []
-                for line_j in self.contents[i + 3 :]:
-                    if len(line_j) == 0:
-                        break
-                    line_elements = line_j.split()
-                    if len(line_elements) == 6:
-                        forces.append(
-                            [
-                                float(line_elements[-3]),
-                                float(line_elements[-2]),
-                                float(line_elements[-1]),
-                            ]
-                        )
-                list_of_all_forces.append(np.array(forces))
+        for i in self._gradient_indices:
+            forces = []
+            for line_j in self.contents[i + 3 :]:
+                if len(line_j) == 0:
+                    break
+                line_elements = line_j.split()
+                if len(line_elements) == 6:
+                    forces.append(
+                        [
+                            float(line_elements[-3]),
+                            float(line_elements[-2]),
+                            float(line_elements[-1]),
+                        ]
+                    )
+            list_of_all_forces.append(np.array(forces))
         if len(list_of_all_forces) == 0:
             return None
         return list_of_all_forces
@@ -960,11 +965,22 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
         # Pair them by position in the file, not by count: some runs
         # (e.g. NEB-TS) print extra energies with no coordinate block.
         block_energies = self._get_orientation_energies(blocks)
+        block_forces = self._get_orientation_forces(blocks)
 
-        # Clean duplicate structures (e.g., last
-        # structure might repeat in some cases).
+        # Even a very small final optimization step can be a distinct
+        # stationary-point evaluation within the duplicate tolerance.
         num_blocks = len(orientations)
-        clean_duplicate_structure(orientations)
+        final_evaluation = (
+            num_blocks > 1
+            and block_energies[-1] is not None
+            and self.normal_termination
+            and any(
+                "FINAL ENERGY EVALUATION AT THE STATIONARY POINT" in line
+                for line in self.contents[blocks[-2][0] : blocks[-1][0]]
+            )
+        )
+        if not final_evaluation:
+            clean_duplicate_structure(orientations)
         if len(orientations) < num_blocks:
             dropped_energy = block_energies.pop()
             # Same geometry printed twice with the energy only after the
@@ -972,22 +988,24 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
             # copy takes that energy.
             if block_energies[-1] is None:
                 block_energies[-1] = dropped_energy
+            dropped_force = block_forces.pop()
+            if block_forces[-1] is None:
+                block_forces[-1] = dropped_force
 
-        # Handle job termination
-        if self.normal_termination:
-            num_structures = len(orientations)
-        else:
-            # For abnormal termination, exclude the last structure (likely incomplete)
-            num_structures = max(0, len(orientations) - 1)
-            if num_structures == 0:
+        # The last block of an interrupted job may be incomplete.
+        if not self.normal_termination:
+            orientations.pop()
+            block_energies.pop()
+            block_forces.pop()
+            if not orientations:
                 return []
-        orientations = orientations[:num_structures]
-        block_energies = block_energies[:num_structures]
 
         # Keep the structures that have an energy of their own.
         paired = [
-            (coords, energy)
-            for coords, energy in zip(orientations, block_energies)
+            (coords, energy, force)
+            for coords, energy, force in zip(
+                orientations, block_energies, block_forces
+            )
             if energy is not None
         ]
         if not paired:
@@ -998,8 +1016,7 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
                 "coordinate block needs a matching energy; the file may be "
                 "truncated or not written by ORCA."
             )
-        orientations = [coords for coords, _ in paired]
-        energies = [energy for _, energy in paired]
+        orientations, energies, forces = map(list, zip(*paired))
 
         # Handle PBC (default to None if not present in ORCA output).
         # Built after the energy pairing so it matches the kept structures;
@@ -1008,21 +1025,8 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
         orientations_pbc = self._get_pbc_conditions() or [None] * len(
             orientations
         )
-        forces = (
-            self.forces
-            if self.forces is not None
-            else [None] * len(orientations)
-        )
-
-        # Truncate to the shortest of structures, energies and forces
-        num_structures_to_use = min(len(orientations), len(forces))
-        orientations = orientations[:num_structures_to_use]
-        orientations_pbc = orientations_pbc[:num_structures_to_use]
-        energies = energies[:num_structures_to_use]
-        forces = forces[:num_structures_to_use]
-
         # Calculate is_optimized_structure_list
-        is_optimized = [False] * num_structures_to_use
+        is_optimized = [False] * len(paired)
         optimized_indices = getattr(self, "optimized_steps_indices", None)
         include_intermediate = getattr(self, "include_intermediate", False)
         if optimized_indices and include_intermediate:
@@ -1047,7 +1051,7 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
                 if hasattr(self, "list_of_pbc_conditions")
                 else None
             ),
-            num_structures=num_structures_to_use,
+            num_structures=len(paired),
             is_optimized_structure_list=is_optimized,
         )
 
@@ -1126,6 +1130,21 @@ class ORCAOutput(ThermochemistryMixin, ORCAFileMixin):
         Extract all Cartesian coordinate blocks from the ORCA output.
         """
         return [coords for _, coords in self._get_orientation_blocks()]
+
+    def _get_orientation_forces(self, blocks):
+        """Match the first gradient in each coordinate block to its geometry.
+
+        ORCA can evaluate the energy at the final stationary point without
+        printing another gradient. Missing gradients must not shift later
+        ones or shorten the trajectory.
+        """
+        starts = [start for start, _ in blocks]
+        forces = [None] * len(blocks)
+        for line, force in zip(self._gradient_indices, self.forces or []):
+            index = bisect_right(starts, line) - 1
+            if index >= 0 and forces[index] is None:
+                forces[index] = force
+        return forces
 
     def _get_orientation_energies(self, blocks):
         """

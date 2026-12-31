@@ -1945,7 +1945,32 @@ class TestStaticDatabaseContent:
             == assembled.molecules[-1]["chemical_formula"]
             == "H2O"
         )
-        assert len(record["molecules"]) == len(assembled.molecules) == 5
+        # This archived record predates retention of the gradient-free
+        # stationary point. Its five frames are the unchanged trajectory
+        # prefix, and a fresh import also includes the final evaluation.
+        assert len(record["molecules"]) == 5
+        assert len(assembled.molecules) == 6
+        for stored, parsed in zip(
+            record["molecules"], assembled.molecules[:-1]
+        ):
+            np.testing.assert_array_equal(
+                stored["positions"], parsed["positions"]
+            )
+            assert stored["energy"] == parsed["energy"]
+            assert not parsed["is_optimized_structure"]
+        final = assembled.molecules[-1]
+        assert final["is_optimized_structure"]
+        assert (
+            final["energy"]
+            == assembled.results["total_energy"]
+            == -76.323311011349
+        )
+        assert final["forces"] is None
+        ids = [m["structure_id"] for m in assembled.molecules]
+        assert assembled.meta["trajectory_id"] == compute_trajectory_id(ids)
+        assert assembled.meta["trajectory_id"] != compute_trajectory_id(
+            ids[:-1]
+        )
 
     def test_h2o_molecule(self, database_chemsmart_file):
         """H2O molecule: composition, topology, and cross-record linkage.

@@ -895,6 +895,56 @@ class TestORCAOutput:
         assert orca_out.total_core_hours == orca_out.total_service_unit == 0.0
         assert orca_out.total_elapsed_walltime == 0.0
 
+    def test_gradients_stay_with_their_coordinate_blocks(self, write_tmp_file):
+        coords = (
+            "CARTESIAN COORDINATES (ANGSTROEM)\n"
+            "----------------------------------\n"
+            "  O   0.000000   0.000000   {z:.6f}\n\n"
+        )
+        gradient = (
+            "CARTESIAN GRADIENT\n------------------\n\n"
+            "  0 O : 0.000000 0.000000 {g:.6f}\n\n"
+        )
+        content = (
+            coords.format(z=0.1)
+            + "FINAL SINGLE POINT ENERGY   -76.100000\n"
+            + gradient.format(g=0.01)
+            + coords.format(z=0.2)
+            + "FINAL SINGLE POINT ENERGY   -76.200000\n"
+            + coords.format(z=0.3)  # no matching energy
+            + gradient.format(g=0.03)
+            + coords.format(z=0.4)
+            + "FINAL SINGLE POINT ENERGY   -76.400000\n"
+            + gradient.format(g=0.04)
+            + "****ORCA TERMINATED NORMALLY****\n"
+        )
+        out = ORCAOutput(write_tmp_file("sparse_gradients.out", content))
+        structures = out.all_structures
+        assert [m.energy for m in structures] == [-76.1, -76.2, -76.4]
+        assert len(out.forces) == 3
+        assert structures[0].forces[0, 2] == 0.01
+        assert structures[1].forces is None
+        assert structures[2].forces[0, 2] == 0.04
+
+    def test_stationary_point_survives_small_final_step(self, write_tmp_file):
+        """The final displacement can fall within the duplicate tolerance."""
+        coords = (
+            "CARTESIAN COORDINATES (ANGSTROEM)\n"
+            "----------------------------------\n"
+            "  O   0.000000   0.000000   {z:.6f}\n\n"
+        )
+        content = (
+            coords.format(z=1.000000)
+            + "FINAL SINGLE POINT ENERGY   -76.100000\n"
+            + "   *** FINAL ENERGY EVALUATION AT THE STATIONARY POINT ***\n"
+            + coords.format(z=1.000001)
+            + "FINAL SINGLE POINT ENERGY   -76.100001\n"
+            + "****ORCA TERMINATED NORMALLY****\n"
+        )
+        out = ORCAOutput(write_tmp_file("small_step.out", content))
+        assert out.molecule.positions[0, 2] == 1.000001
+        assert out.molecule.energy == -76.100001
+
     def test_water_optimized_output(self, water_output_gas_path):
         orca_out = ORCAOutput(filename=water_output_gas_path)
         assert orca_out.forces is not None
@@ -908,7 +958,18 @@ class TestORCAOutput:
         assert isinstance(molecule, Molecule)
         assert molecule.symbols == ["O", "H", "H"]
         assert orca_out.molecule.empirical_formula == "H2O"
-        assert np.allclose(
+        # The stationary point has an energy but no new gradient.
+        structures = orca_out.all_structures
+        assert len(structures) == 6
+        assert len(orca_out.forces) == 5
+        assert [m.energy for m in structures] == orca_out.energies
+        for step, forces in zip(structures[:-1], orca_out.forces):
+            np.testing.assert_array_equal(step.forces, forces)
+            assert not step.is_optimized_structure
+        assert molecule.is_optimized_structure
+        assert molecule.forces is None
+        assert molecule.energy == -76.323311011349
+        np.testing.assert_array_equal(
             orca_out.optimized_geometry,
             np.array(
                 [
@@ -917,7 +978,6 @@ class TestORCAOutput:
                     [0.755205, 0.0, -0.50967],
                 ]
             ),
-            rtol=1e-03,
         )
         assert math.isclose(orca_out.final_energy, -76.32331101, rel_tol=1e-4)
         assert math.isclose(
@@ -2520,23 +2580,32 @@ class TestORCAOutput:
         assert isinstance(molecule, Molecule)
         assert molecule.symbols == ["C", "Cl", "H", "H", "H", "F"]
         assert molecule.empirical_formula == "CH3ClF"
-        assert np.allclose(
-            molecule.positions,
-            np.array(
-                [
-                    [
-                        [-0.000000e00, -1.080000e-03, -4.434500e-02],
-                        [0.000000e00, 1.833000e-03, 1.978187e00],
-                        [-0.000000e00, 1.057065e00, -2.682420e-01],
-                        [9.166220e-01, -5.311370e-01, -2.657160e-01],
-                        [-9.166220e-01, -5.311370e-01, -2.657160e-01],
-                        [1.000000e-06, 4.457000e-03, -2.155338e00],
-                    ]
-                ]
-            ),
-            rtol=1e-4,
+        previous = orca_out.all_structures[-2]
+        assert previous.energy == -599.599021766265
+        np.testing.assert_array_equal(
+            previous.positions,
+            [
+                [0.000000, -0.001080, -0.044345],
+                [0.000000, 0.001833, 1.978187],
+                [0.000000, 1.057065, -0.268242],
+                [0.916622, -0.531137, -0.265716],
+                [-0.916622, -0.531137, -0.265716],
+                [0.000001, 0.004457, -2.155338],
+            ],
         )
-        assert math.isclose(molecule.energy, -599.599020937503, rel_tol=1e-4)
+        np.testing.assert_array_equal(
+            molecule.positions,
+            [
+                [0.000000, -0.001136, -0.044596],
+                [0.000000, 0.001774, 1.978028],
+                [0.000000, 1.057066, -0.268196],
+                [0.916761, -0.531061, -0.265604],
+                [-0.916761, -0.531060, -0.265605],
+                [0.000000, 0.004417, -2.155197],
+            ],
+        )
+        assert molecule.energy == -599.599020937503
+        assert molecule.forces is None
         assert math.isclose(
             orca_out.final_nuclear_repulsion, 86.95944182533995, rel_tol=1e-4
         )
