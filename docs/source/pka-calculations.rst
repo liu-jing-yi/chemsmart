@@ -253,12 +253,13 @@ For each sampled species (HA, A⁻, and HRef / Ref⁻ when a reference acid is s
        -> N gas-phase optimization/frequency calculations
        -> N solvent single-point calculations
        -> N conformer solution free energies
+       -> one representative per distinct optimized minimum
        -> one ensemble effective free energy
 
 Each selected conformer receives its own gas-phase opt+freq job and a solvent single-point on that optimized geometry.
 Gas-phase and solvent outputs must form a matching pair: the same count, in conformer order (``c1``, ``c2``, …,
-``c10``). A mismatch raises an error that names the species and both counts. Analysis does not drop later conformers
-when ensemble files exist.
+``c10``). A mismatch raises an error that names the species and both counts. CHEMSMART validates every pair before
+checking for duplicate minima.
 
 With ``--sampling``, CREST must terminate normally for both target species and both reference species when a reference
 is specified. Each search must yield at least one usable geometry. If a search fails or its coordinates are missing or
@@ -268,6 +269,15 @@ A normal search can yield fewer conformers than requested. CHEMSMART uses the av
 the CREST logs and coordinates alongside the DFT results so that a restart can verify sampling.
 
 **Analysis**
+
+For Gaussian and ORCA, CHEMSMART checks each target and reference species separately. Two optimized structures count as
+duplicates if their gas-phase electronic energies differ by at most 0.05 kcal/mol and their all-atom root-mean-square
+deviation is at most 0.10 Å after alignment. The alignment allows translation, rotation, and permutations of equivalent
+atoms that preserve elements and connectivity. It includes hydrogen atoms and excludes reflections.
+
+CHEMSMART processes pairs in order of increasing solution free energy. It retains a pair only if it differs from all
+previously retained minima. The log identifies excluded duplicates and their representatives. The reported conformer
+counts and Boltzmann sum include only retained pairs. All output files remain available.
 
 Ensemble free energies use the dual-level :math:`G_{\text{eff}}` above. Checks on completed outputs are under
 :ref:`pka-output-analysis`.

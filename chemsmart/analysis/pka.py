@@ -6,6 +6,9 @@ import os
 import re
 from pathlib import Path
 
+import networkx as nx
+import numpy as np
+
 from chemsmart.analysis.thermochemistry import Thermochemistry
 from chemsmart.utils.constants import (
     HARTREE_TO_KCAL_MOL,
@@ -14,9 +17,12 @@ from chemsmart.utils.constants import (
     energy_conversion,
 )
 from chemsmart.utils.repattern import conformer_index_suffix_pattern
+from chemsmart.utils.utils import kabsch_align
 
 logger = logging.getLogger(__name__)
 
+_DUPLICATE_RMSD_ANGSTROM = 0.10
+_DUPLICATE_ENERGY_KCAL_MOL = 0.05
 _THERMOCHEMISTRY_TYPE = Thermochemistry
 _PKA_CONFORMER_SUFFIX_RE = re.compile(conformer_index_suffix_pattern)
 
@@ -97,8 +103,12 @@ def pka_gas_phase_data(
     cutoff_enthalpy=100.0,
     entropy_method="grimme",
     temperature_records=None,
+    molecule_records=None,
 ):
-    """Return gas-phase SCF energy and qh-G correction in Hartree."""
+    """Return gas-phase SCF energy and qh-G correction in Hartree.
+
+    Optionally collect the optimized structures without rereading the files.
+    """
     thermo = Thermochemistry(
         filename=filepath,
         **_pka_thermochemistry_kwargs(
@@ -127,6 +137,8 @@ def pka_gas_phase_data(
     )
     qh_gibbs_au = energy_conversion("j/mol", "hartree", qh_gibbs_j_mol)
     _record_parsed_temperature(thermo, filepath, temperature_records)
+    if molecule_records is not None:
+        molecule_records.append(getattr(thermo, "molecule", None))
     return electronic_energy_au, qh_gibbs_au - electronic_energy_au
 
 
@@ -268,6 +280,78 @@ def _normalize_pka_file_arg(value):
     return paths
 
 
+class _PkaGeometryMatcher(nx.isomorphism.GraphMatcher):
+    """Prune impossible atom permutations before fitting symmetric molecules."""
+
+    def __init__(self, left_graph, right_graph, xyz, other):
+        super().__init__(
+            left_graph,
+            right_graph,
+            node_match=nx.isomorphism.categorical_node_match("element", None),
+        )
+        self.left_distances = np.linalg.norm(xyz[:, None] - xyz, axis=2)
+        self.right_distances = np.linalg.norm(other[:, None] - other, axis=2)
+        # A distance change is bounded by the sum of the two displacements,
+        # hence by sqrt(2N) times the all-atom RMSD for any acceptable fit.
+        self.max_change = math.sqrt(2 * len(xyz)) * _DUPLICATE_RMSD_ANGSTROM
+
+    def semantic_feasibility(self, i, j):
+        if not super().semantic_feasibility(i, j):
+            return False
+        return all(
+            abs(self.left_distances[i, a] - self.right_distances[j, b])
+            <= self.max_change
+            for a, b in self.core_1.items()
+        )
+
+
+def _same_pka_geometry(left, right, left_graph, right_graph):
+    """Test all-atom RMSD under proper rotations and molecular symmetry."""
+    xyz = np.asarray(left.positions)
+    other = np.asarray(right.positions)
+    matcher = _PkaGeometryMatcher(left_graph, right_graph, xyz, other)
+    for mapping in matcher.isomorphisms_iter():
+        order = [mapping[i] for i in range(len(xyz))]
+        if kabsch_align(xyz, other[order])[-1] <= _DUPLICATE_RMSD_ANGSTROM:
+            return True
+    return False
+
+
+def _distinct_pka_conformers(molecules, e_gas, g_soln, gas_files, label):
+    """Keep the lowest solution free energy pair for each optimized minimum."""
+    graphs = {}
+    retained = []
+    for i in sorted(range(len(g_soln)), key=g_soln.__getitem__):
+        for j in retained:
+            delta = abs(e_gas[i] - e_gas[j]) * HARTREE_TO_KCAL_MOL
+            if delta > _DUPLICATE_ENERGY_KCAL_MOL:
+                continue
+            left, right = molecules[i], molecules[j]
+            # Energy alone cannot establish that two minima are identical.
+            if left is None or right is None:
+                continue
+            if (left.charge, left.multiplicity) != (
+                right.charge,
+                right.multiplicity,
+            ):
+                continue
+            for k in (i, j):
+                if k not in graphs:
+                    graphs[k] = molecules[k].to_graph()
+            if _same_pka_geometry(left, right, graphs[i], graphs[j]):
+                logger.info(
+                    "%s: excluding duplicate %s from pKa ensemble, keeping %s",
+                    label,
+                    gas_files[i],
+                    gas_files[j],
+                )
+                break
+        else:
+            retained.append(i)
+    # Preserve input order for the reported component energies.
+    return sorted(retained)
+
+
 def _species_solution_free_energy(
     gas_files, solv_files, thermo_kwargs, temperature, label
 ):
@@ -286,6 +370,7 @@ def _species_solution_free_energy(
     e_solv_values = []
     g_soln_values = []
     temperature_records = []
+    molecules = [] if len(gas_files) > 1 else None
     for index, (gas_file, solv_file) in enumerate(
         zip(gas_files, solv_files), start=1
     ):
@@ -293,6 +378,7 @@ def _species_solution_free_energy(
             e_gas, g_corr = pka_gas_phase_data(
                 gas_file,
                 temperature_records=temperature_records,
+                molecule_records=molecules,
                 **thermo_kwargs,
             )
         except ValueError as exc:
@@ -312,6 +398,13 @@ def _species_solution_free_energy(
         e_solv_values.append(e_solv)
         g_soln_values.append(e_solv + g_corr)
     _warn_inconsistent_conformer_temperatures(label, temperature_records)
+    first = 0
+    if molecules is not None:
+        retained = _distinct_pka_conformers(
+            molecules, e_gas_values, g_soln_values, gas_files, label
+        )
+        first = retained[0]
+        g_soln_values = [g_soln_values[i] for i in retained]
     n_conformers = len(g_soln_values)
     g_soln = (
         ensemble_effective_free_energy(g_soln_values, temperature)
@@ -319,9 +412,9 @@ def _species_solution_free_energy(
         else g_soln_values[0]
     )
     return {
-        "E_gas": e_gas_values[0],
-        "G_corr": g_corr_values[0],
-        "E_solv": e_solv_values[0],
+        "E_gas": e_gas_values[first],
+        "G_corr": g_corr_values[first],
+        "E_solv": e_solv_values[first],
         "G_soln": g_soln,
         "num_conformers": n_conformers,
     }
@@ -351,7 +444,8 @@ def compute_pka(
     Each species file argument may be a path or a sequence of paths. For a
     species with more than one conformer, ``G_soln,i = E_solv,i + G_corr,i``
     is computed per conformer and replaced by the ensemble effective free
-    energy ``G_eff = -RT ln Σ exp(-G_i / RT)``.
+    energy ``G_eff = -RT ln Σ exp(-G_i / RT)``. Duplicate optimized minima
+    contribute only their lowest-G_soln pair to the sum and reported count.
 
     For ``scheme='direct'``, ``delta_G_proton`` is G_soln(H+) in kcal/mol.
     If omitted, a T-dependent aqueous default is computed from Kelly,
